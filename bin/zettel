@@ -11,15 +11,12 @@
 #   zettel daily    --nb NAME PATH -- TEXT       append a timestamped entry to today's journal
 #   zettel types    --nb NAME PATH               note types (zk groups and templates) of a notebook
 #   zettel types    add TYPE --nb NAME PATH      add a note type: a group with its own folder and template
-#   zettel init     PATH                         create a notebook with Zettel's defaults, or make an
-#                                             existing one safe to sync (.gitignore, .stignore, .gitattributes)
+#   zettel init     PATH                         create a notebook with Zettel's defaults, or bring an
+#                                             existing one up to date (zk daily, .stignore)
 #   zettel notebook list|add NAME PATH|remove NAME|default NAME
 #                                             manage the notebooks in Zettel's config
 #   zettel config [path]                         create the config if missing, print its path
 #   zettel setup [--check|--no-shortcut|--remove] shortcut, `zettel` command and config (see cmd_setup)
-#   zettel trust PATH...                         trust a notebook's zk configuration as it is now
-#   zettel trust --diff PATH                     what changed in .zk since it was last trusted
-#   zettel trust --forget PATH                   stop trusting a notebook
 #
 # Zettel's settings live in ${XDG_CONFIG_HOME:-~/.config}/zettel/config.jsonc. The
 # window reads them itself and passes what a command needs as options:
@@ -34,11 +31,15 @@
 # User text only ever travels as argv or stdin, never through eval or a shell
 # string, so a query or note cannot run commands.
 #
-# A notebook's own zk configuration can: an [alias] named like a zk command
-# replaces it, and templates can call {{sh}}. A notebook that arrives through
-# sync, git or an archive is someone else's code, so zk is only run on a
-# notebook whose .zk folder is exactly as the user last trusted it (see
-# notebook_trusted). Notebooks Zettel creates are trusted from the start.
+# A notebook's own zk configuration can run commands: an [alias] named like a
+# zk command replaces it, [tool] names programs, and templates can call {{sh}}.
+# zk runs all of them through one shell, and takes that shell from ZK_SHELL
+# before anything in the notebook. Zettel points it at `false` for every
+# notebook the user has not marked "allowCommands" in Zettel's own settings
+# (see zk_in), so a notebook from elsewhere cannot run anything through
+# Zettel. zk new only proposes a note (--dry-run); Zettel writes it itself,
+# inside the notebook only, from a template in .zk/templates only. Zettel
+# never runs git or any sync tool.
 
 set -uo pipefail
 
@@ -63,6 +64,23 @@ expand_path() {
 }
 
 is_notebook() { [[ -d $1/.zk ]]; }
+
+# Whether PATH, with every link in it resolved, is ROOT or inside it. Zettel
+# writes only there, so a link a sync brought in cannot point a journal entry
+# or a new note at some other file.
+inside_notebook() {
+  local r p
+  r=$(realpath -e -- "$1") && p=$(realpath -m -- "$2") || return 1
+  [[ $p == "$r" || $p == "$r"/* ]]
+}
+
+# Whether text may be appended to FILE: inside the notebook, not a link, and
+# not a second name (hard link) for a file elsewhere.
+safe_to_append() {
+  inside_notebook "$1" "$2" || return 1
+  [[ -L $2 ]] && return 1
+  [[ ! -e $2 ]] || { [[ -f $2 ]] && (($(stat -c %h -- "$2") == 1)); }
+}
 
 # Replaces FILE with what is on stdin, atomically. A symlinked FILE (stow and
 # other dotfile managers) is written through to its target, and the target's
@@ -121,7 +139,7 @@ while (($#)); do
     [[ -n $journal_dir ]] || journal_dir="journal"
     shift 2
     ;;
-  --check | --no-shortcut | --remove | --diff | --forget)
+  --check | --no-shortcut | --remove)
     positional+=("$1")
     shift
     ;;
@@ -158,152 +176,41 @@ need_one_notebook() {
   is_notebook "${nb_paths[0]}" || die "not a zk notebook: ${nb_paths[0]}"
 }
 
-# --- trust -------------------------------------------------------------------
+# --- commands ----------------------------------------------------------------
 
 STATE_DIR=${ZETTEL_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/zettel}
-TRUST_FILE=$STATE_DIR/trusted.json
+NO_SHELL=$(command -v false || echo /bin/false)
 
-# Every file in a .zk folder (config, templates, anything added later),
-# following symlinks, NUL-separated and sorted. Only zk's own index is left
-# out, and only by its exact paths at the top of .zk: it changes on every
-# reindex, but a file elsewhere that merely shares its name is checked.
-zk_files() {
-  (cd "$1" && find -L . \( -path ./notebook.db -o -path ./notebook.db-wal \
-    -o -path ./notebook.db-shm -o -path ./notebook.db-journal \) -prune \
-    -o -type f -print0 2>/dev/null | LC_ALL=C sort -z)
-}
-
-# One hash over those files. File names are part of the hash, so adding a file
-# changes it too.
-notebook_hash() {
-  local dir=$1/.zk
-  [[ -d $dir ]] || return 1
-  (cd "$dir" && zk_files . | xargs -0r sha256sum --) | sha256sum | cut -d' ' -f1
-}
-
-notebook_key() { realpath -m -- "$1"; }
-
-# A copy of .zk as it was when trusted, kept only to show what changed. It holds
-# the text files that live inside .zk; a link leading outside it, a binary file
-# or one over VIEW_MAX becomes a single line naming it and its hash, so nothing
-# from elsewhere is copied or shown, yet a change to it still shows.
-snapshot_dir() { printf '%s/trusted/%s' "$STATE_DIR" "$(notebook_key "$1" | sha256sum | cut -c1-32)"; }
-
-VIEW_MAX=262144
-
-render_view() (
-  umask 077
-  zk=$1 out=$2
-  base=$(realpath -- "$zk") && mkdir -p -- "$out" || exit 1
-  while IFS= read -r -d '' f; do
-    f=${f#./}
-    real=$(realpath -- "$zk/$f") || continue
-    reason=""
-    if [[ $real != "$base"/* ]]; then reason=outside
-    elif (($(stat -c %s -- "$real") > VIEW_MAX)); then reason=large
-    elif [[ -s $real ]] && ! grep -Iq '' -- "$real"; then reason=binary
-    fi
-    mkdir -p -- "$out/$(dirname -- "$f")" || exit 1
-    if [[ -z $reason ]]; then
-      cat -- "$real" >"$out/$f" || exit 1
-    else
-      [[ $reason == outside ]] || real=""
-      printf 'zettel:hidden\t%s\t%s\t%s\n' "$reason" "$(sha256sum -- "$zk/$f" | cut -c1-12)" "$real" >"$out/$f" || exit 1
-    fi
-  done < <(zk_files "$zk")
-)
-
-save_snapshot() {
-  local snap tmp
-  snap=$(snapshot_dir "$1")
-  tmp=$snap.tmp.$$
-  mkdir -p "$STATE_DIR/trusted" && chmod 700 "$STATE_DIR/trusted" || return 1
-  rm -rf "$tmp"
-  render_view "$1/.zk" "$tmp" || { rm -rf "$tmp"; return 1; }
-  rm -rf "$snap" && mv "$tmp" "$snap"
-}
-
-notebook_trusted() {
-  local h key
-  [[ -f $TRUST_FILE ]] || return 1
-  h=$(notebook_hash "$1") || return 1
-  key=$(notebook_key "$1")
-  jq -e --arg k "$key" --arg h "$h" '.[$k] == $h' "$TRUST_FILE" >/dev/null 2>&1
-}
-
-trust_notebook() {
-  local h key current='{}'
-  h=$(notebook_hash "$1") || return 1
-  key=$(notebook_key "$1")
-  mkdir -p "$STATE_DIR" || return 1
-  [[ -f $TRUST_FILE ]] && current=$(jq -c 'if type == "object" then . else {} end' "$TRUST_FILE" 2>/dev/null || echo '{}')
-  save_snapshot "$1" || return 1
-  jq -c --arg k "$key" --arg h "$h" '.[$k] = $h' <<<"$current" >"$TRUST_FILE.tmp.$$" &&
-    mv -f "$TRUST_FILE.tmp.$$" "$TRUST_FILE"
-}
-
-forget_notebook() {
-  local key
-  key=$(notebook_key "$1")
-  rm -rf "$(snapshot_dir "$1")"
-  [[ -f $TRUST_FILE ]] || return 0
-  jq -c --arg k "$key" 'if type == "object" then del(.[$k]) else {} end' "$TRUST_FILE" >"$TRUST_FILE.tmp.$$" &&
-    mv -f "$TRUST_FILE.tmp.$$" "$TRUST_FILE"
-}
-
-# Unified diff of .zk against the trusted copy (or against nothing, for a
-# notebook never trusted here), paths relative to .zk, capped for the window.
-trust_diff() {
-  local root=$1 snap work
-  snap=$(snapshot_dir "$root")
-  work=$(mktemp -d) || return 1
-  if render_view "$root/.zk" "$work/b"; then
-    if [[ -d $snap ]]; then ln -s "$snap" "$work/a"; else mkdir "$work/a"; fi
-    (cd "$work" && LC_ALL=C diff -ruN a b 2>/dev/null) |
-      sed -e "/^\(+++\|---\) /s/\t.*//" | head -n 400 | cut -c1-300
+# Notebooks whose commands the user allowed, by real path. Read once, from
+# Zettel's settings file only: a notebook folder can never allow itself.
+ALLOWED=""
+ALLOWED_READ=false
+commands_allowed() {
+  local p want
+  if ! $ALLOWED_READ; then
+    ALLOWED_READ=true
+    while IFS= read -r p; do
+      [[ -n $p ]] && ALLOWED+=$(realpath -m -- "$(expand_path "$p")")$'\n'
+    done < <(read_config 2>/dev/null | jq -r '.notebooks[]? | select(.allowCommands == true) | .path' 2>/dev/null)
   fi
-  rm -rf "$work"
-  return 0
+  want=$(realpath -m -- "$1")
+  [[ -n $want ]] && grep -qxF -- "$want" <<<"$ALLOWED"
 }
 
-need_trusted() {
-  notebook_trusted "$1" || die "untrusted notebook: $1"
+# Runs zk for the notebook at ROOT. Unless the user allowed that notebook's
+# commands, zk gets a shell that does nothing: aliases, {{sh}} and [tool]
+# programs all fail instead of running.
+zk_in() {
+  local root=$1
+  shift
+  if commands_allowed "$root"; then zk "$@"; else ZK_SHELL=$NO_SHELL zk "$@"; fi
 }
 
-cmd_trust() {
-  local mode=trust p rows="[]"
-  case ${positional[0]:-} in
-  --diff | --forget)
-    mode=${positional[0]#--}
-    positional=("${positional[@]:1}")
-    ;;
-  esac
-  ((${#positional[@]})) || die "usage: zettel trust [--diff|--forget] PATH..."
-  if [[ $mode == diff ]]; then
-    p=$(expand_path "${positional[0]}")
-    is_notebook "$p" || die "not a zk notebook: $p"
-    local known=false
-    [[ -d $(snapshot_dir "$p") ]] && known=true
-    trust_diff "$p" | jq -Rsc --arg path "$p" --argjson known $known \
-      '{path: $path, known: $known, diff: .}'
-    return
-  fi
-  if [[ $mode == forget ]]; then
-    for p in "${positional[@]}"; do
-      p=$(expand_path "$p")
-      forget_notebook "$p" || die "cannot update $TRUST_FILE"
-      rows=$(jq -c --arg p "$p" '. + [$p]' <<<"$rows")
-    done
-    jq -cn --argjson t "$rows" '{forgotten: $t}'
-    return
-  fi
-  for p in "${positional[@]}"; do
-    p=$(expand_path "$p")
-    is_notebook "$p" || die "not a zk notebook: $p"
-    trust_notebook "$p" || die "cannot save trust for $p"
-    rows=$(jq -c --arg p "$p" '. + [$p]' <<<"$rows")
-  done
-  jq -cn --argjson t "$rows" '{trusted: $t}'
+# Writes stdin to .zk/REL (or appends with "append"), never through a link.
+zk_write() {
+  local f=$1/.zk/$2
+  [[ -L $f ]] && return 1
+  if [[ ${3:-} == append ]]; then cat >>"$f"; else cat >"$f"; fi
 }
 
 # --- status ----------------------------------------------------------------
@@ -314,20 +221,29 @@ cmd_status() {
     zk_version=$(zk --version 2>/dev/null | head -1)
   fi
   for i in "${!nb_paths[@]}"; do
-    local p=${nb_paths[$i]} exists=false notebook=false empty=false conflicts="[]" trusted=false
+    local p=${nb_paths[$i]} exists=false notebook=false empty=false conflicts="[]" commands=false
     [[ -e $p ]] && exists=true
     [[ -d $p && -z $(ls -A -- "$p" 2>/dev/null) ]] && empty=true
     if is_notebook "$p"; then
       notebook=true
-      notebook_trusted "$p" && trusted=true
-      conflicts=$(conflict_files "$p" | sed "s|^$p/||" | sort -u | while IFS= read -r c; do
-        printf '%s\037%s\n' "$c" "$(conflict_original <<<"$c")"; done |
+      commands_allowed "$p" && commands=true
+      conflicts=$(conflict_files "$p" | while IFS= read -r c; do printf '%s\n' "${c#"$p"/}"; done | sort -u |
+        while IFS= read -r c; do
+          # The sync tools' markers are in the file name; the folder stays as is.
+          local base orig dir=""
+          [[ $c == */* ]] && dir=${c%/*}/
+          base=$(conflict_original <<<"${c##*/}")
+          [[ -z $base || $base == . || $base == .. || $base == */* ]] && continue
+          orig=$dir$base
+          inside_notebook "$p" "$p/$orig" || continue
+          printf '%s\037%s\n' "$c" "$orig"
+        done |
         jq -Rsc 'split("\n") | map(select(. != "") | split("\u001f") | {copy: .[0], original: .[1]})')
     fi
     rows=$(jq -c --arg name "${nb_names[$i]}" --arg path "$p" \
-      --argjson exists $exists --argjson notebook $notebook --argjson empty $empty --argjson conflicts "$conflicts" --argjson trusted $trusted \
+      --argjson exists $exists --argjson notebook $notebook --argjson empty $empty --argjson conflicts "$conflicts" --argjson commands $commands \
       --argjson home "$([[ ${p%/} == "${HOME%/}" ]] && echo true || echo false)" \
-      '. + [{name: $name, path: $path, exists: $exists, empty: $empty, notebook: $notebook, trusted: $trusted, isHome: $home, conflicts: $conflicts}]' <<<"$rows")
+      '. + [{name: $name, path: $path, exists: $exists, empty: $empty, notebook: $notebook, commands: $commands, isHome: $home, conflicts: $conflicts}]' <<<"$rows")
   done
   jq -cn --arg zk "$zk_version" --argjson notebooks "$rows" \
     '{zk: ($zk != ""), zkVersion: $zk, notebooks: $notebooks}'
@@ -405,26 +321,22 @@ cmd_search() {
     [[ $arg == --match ]] && sort_args=()
   done
 
-  local i lists=() errors="[]" untrusted="[]" usable=()
+  local i lists=() errors="[]" usable=()
   for i in "${!nb_paths[@]}"; do
     local p=${nb_paths[$i]} name=${nb_names[$i]} out
     if ! is_notebook "$p"; then
       errors=$(jq -c --arg n "$name" '. + [$n]' <<<"$errors")
       continue
     fi
-    if ! notebook_trusted "$p"; then
-      untrusted=$(jq -c --arg n "$name" '. + [$n]' <<<"$untrusted")
-      continue
-    fi
-    usable+=("$i")
-    if out=$(zk list --notebook-dir "$p" --format json --quiet --no-pager \
+    if out=$(zk_in "$p" list --notebook-dir "$p" --format json --quiet --no-pager \
       --limit "$limit" "${sort_args[@]}" "${filter_args[@]}" 2>/dev/null); then
       [[ -z $out ]] && out="[]"
-      lists+=("$(note_rows "$name" "$p" <<<"$out")")
     else
       # zk exits non-zero for a query it cannot run; treat as no results.
-      lists+=("[]")
+      out="[]"
     fi
+    usable+=("$i")
+    lists+=("$(note_rows "$name" "$p" <<<"$out")")
   done
 
   # Nothing at all? Try once more, forgiving endings and е/ё.
@@ -440,7 +352,7 @@ cmd_search() {
       lists=()
       for i in "${usable[@]}"; do
         local p=${nb_paths[$i]} name=${nb_names[$i]} out
-        out=$(zk list --notebook-dir "$p" --format json --quiet --no-pager --limit "$limit" \
+        out=$(zk_in "$p" list --notebook-dir "$p" --format json --quiet --no-pager --limit "$limit" \
           --sort modified- --match-strategy re "${fuzzy_args[@]}" "${tag_args[@]}" 2>/dev/null) || out="[]"
         [[ -z $out ]] && out="[]"
         lists+=("$(note_rows "$name" "$p" <<<"$out")")
@@ -449,11 +361,11 @@ cmd_search() {
   fi
 
   # Interleave notebooks so relevance ranking survives the merge, then cap.
-  printf '%s\n' "${lists[@]:-[]}" | jq -cs --argjson limit "$limit" --argjson errors "$errors" --argjson untrusted "$untrusted" '
+  printf '%s\n' "${lists[@]:-[]}" | jq -cs --argjson limit "$limit" --argjson errors "$errors" '
     . as $lists
     | ([ $lists[] | length ] | max // 0) as $n
     | { notes: ([ range(0; $n) as $i | $lists[] | .[$i] // empty ] | .[0:$limit]),
-        errors: $errors, untrusted: $untrusted }'
+        errors: $errors }'
 }
 
 # --- types -----------------------------------------------------------------
@@ -487,12 +399,8 @@ types_json() {
       END { flush() }' "$cfg")
   fi
 
-  local default_tpl="default.md"
-  if [[ -f $cfg ]]; then
-    default_tpl=$(awk '/^[[:space:]]*\[/ { top = ($0 ~ /^[[:space:]]*\[note\]/) ; next }
-      top && /^[[:space:]]*template[[:space:]]*=/ { if (match($0, /"[^"]*"/)) { print substr($0, RSTART + 1, RLENGTH - 2); exit } }' "$cfg")
-    [[ -n $default_tpl ]] || default_tpl="default.md"
-  fi
+  local default_tpl
+  default_tpl=$(default_template "$root")
 
   local rows=() used=" default.md journal.md $default_tpl " id dir tpl
   while IFS=$'\037' read -r id dir tpl; do
@@ -516,6 +424,32 @@ types_json() {
   done
 
   printf '%s\n' "${rows[@]}" | jq -cs '[ .[] | select(. != null) ] | unique_by(.id)'
+}
+
+# The [note] template the config names, read the simple way; default.md when
+# it names none. Only a hint: template_file decides what zk may actually use.
+default_template() {
+  local cfg=$1/.zk/config.toml t=""
+  if [[ -f $cfg ]]; then
+    t=$(awk '/^[[:space:]]*\[/ { top = ($0 ~ /^[[:space:]]*\[note\]/) ; next }
+      top && /^[[:space:]]*template[[:space:]]*=/ { if (match($0, /"[^"]*"/)) { print substr($0, RSTART + 1, RLENGTH - 2); exit } }' "$cfg")
+  fi
+  printf '%s' "${t:-default.md}"
+}
+
+# The template file zk is told to use, by full path: always a plain file in
+# the notebook's .zk/templates. Zettel never lets zk pick a template from the
+# config, since a config can name one anywhere (../.., absolute, spelled
+# across lines), and zk would copy that file, say a private key, into a note
+# that sync then carries off.
+template_file() {
+  local root=$1 name=$2 dir f
+  [[ -n $name && $name != /* && /$name/ != */../* && /$name/ != */./* && $name != *[[:cntrl:]]* ]] || return 1
+  dir=$(realpath -e -- "$root/.zk/templates") || return 1
+  f=$dir/$name
+  [[ -f $f && ! -L $f ]] || return 1
+  [[ $(realpath -e -- "$f") == "$dir"/* ]] || return 1
+  printf '%s' "$f"
 }
 
 template_has_content() {
@@ -552,19 +486,15 @@ add_type() {
   [[ $name == journal ]] && die "journal is built in"
   types_json "$root" | jq -e --arg id "$name" 'any(.[]; .id == $id)' >/dev/null && die "type $name already exists"
 
-  # Zettel's own edit keeps a trusted notebook trusted; it never makes one so.
-  local was_trusted=false
-  notebook_trusted "$root" && was_trusted=true
-  mkdir -p "$root/$name" "$root/.zk/templates" || die "cannot create the $name folder"
-  local tpl=$root/.zk/templates/$name.md
-  if [[ ! -f $tpl ]]; then
-    printf '# {{title}}\n\n{{content}}\n' >"$tpl" || die "cannot write $tpl"
+  inside_notebook "$root" "$root/$name" && mkdir -p -- "$root/$name" || die "cannot create the $name folder"
+  [[ -d $root/.zk/templates && ! -L $root/.zk/templates ]] || mkdir -- "$root/.zk/templates" || die "cannot create .zk/templates"
+  if [[ ! -e $root/.zk/templates/$name.md ]]; then
+    zk_write "$root" "templates/$name.md" < <(printf '# {{title}}\n\n{{content}}\n') || die "cannot write the $name template"
   fi
-  {
+  zk_write "$root" config.toml append < <(
     printf '\n# Note type added by Zettel. Shape its template in .zk/templates/%s.md\n' "$name"
     printf '[group."%s"]\npaths = ["%s"]\n\n[group."%s".note]\ntemplate = "%s.md"\n' "$name" "$name" "$name" "$name"
-  } >>"$cfg" || die "cannot update $cfg"
-  $was_trusted && trust_notebook "$root"
+  ) || die "cannot update $cfg"
   types_json "$root" | jq -c --arg id "$name" '.[] | select(.id == $id)'
 }
 
@@ -582,7 +512,6 @@ cmd_new() {
   need_zk
   need_one_notebook
   local root=${nb_paths[0]}
-  need_trusted "$root"
   [[ -n ${text//[[:space:]]/} || -n $note_type ]] || die "empty note"
 
   local title body tags title_clean dir
@@ -605,43 +534,66 @@ cmd_new() {
   dir=$root
   if [[ -n $inbox_dir ]]; then
     dir=$root/$inbox_dir
-    mkdir -p "$dir" || die "cannot create $dir"
+    inside_notebook "$root" "$dir" && mkdir -p -- "$dir" && inside_notebook "$root" "$dir" || die "cannot create $dir"
   fi
 
-  local type_args=() has_content=true
+  local type_args=() has_content tpl_name tpl_path
+  tpl_name=$(default_template "$root")
   if [[ -n $note_type ]]; then
     local t kind tdir
     t=$(types_json "$root" | jq -c --arg id "$note_type" '.[] | select(.id == $id)')
     [[ -n $t ]] || die "unknown note type: $note_type"
     kind=$(jq -r .kind <<<"$t")
     tdir=$(jq -r .dir <<<"$t")
-    has_content=$(jq -r .hasContent <<<"$t")
+    tpl_name=$(jq -r .template <<<"$t")
     if [[ $kind == group ]]; then
-      if [[ -n $tdir && $tdir != *..* ]]; then
+      if [[ -n $tdir && $tdir != *..* && $tdir != /* ]]; then
         dir=$root/$tdir
-        mkdir -p "$dir" || die "cannot create $dir"
+        inside_notebook "$root" "$dir" && mkdir -p -- "$dir" && inside_notebook "$root" "$dir" || die "cannot create $dir"
       else
         type_args=(--group="$note_type")
       fi
-    else
-      type_args=(--template="$(jq -r .template <<<"$t")")
     fi
     # A typed note without a title is named after its date.
     [[ -z ${title//[[:space:]]/} ]] && title=${date_label:-$(date +%F)}
   fi
 
+  tpl_path=$(template_file "$root" "$tpl_name") || die "template not found in .zk/templates: $tpl_name"
+  type_args+=(--template="$tpl_path")
+  has_content=$(template_has_content "$root" "$tpl_name")
+
   extra_args
-  local path content=$body
+  local path content=$body out err skipped=false
   [[ $has_content == true ]] || content=""
-  path=$(printf '%s' "$content" | zk new --notebook-dir "$root" --interactive \
-    --title="$title" "${type_args[@]}" "${extras[@]}" --print-path -- "$dir" 2>/dev/null | tail -1) || die "zk new failed"
-  [[ -n $path && -f $path ]] || die "zk new did not create a note"
+  out=$(mktemp) && err=$(mktemp) || die "cannot create a temporary file"
+  # zk only proposes the note: its path (last line on stderr) and its text.
+  printf '%s' "$content" | zk_in "$root" new --notebook-dir "$root" --interactive --dry-run \
+    --title="$title" "${type_args[@]}" "${extras[@]}" -- "$dir" >"$out" 2>"$err"
+  path=$(tail -n1 "$err")
+  grep -qF '{{sh}} command failed' "$err" && skipped=true
+  # Zettel writes it: a new file, inside the notebook, not through a link,
+  # wherever the notebook's filename setting would put it.
+  if [[ $path != /* || $path == *[[:cntrl:]]* ]] || ! inside_notebook "$root" "$path" ||
+    [[ -e $path || -L $path ]]; then
+    local why
+    why=$(grep -v '{{sh}} command failed' "$err" | head -c 300 | tr '\n' ' ')
+    rm -f -- "$out" "$err"
+    die "zk new failed: ${why:-$path}"
+  fi
+  if ! mkdir -p -- "$(dirname -- "$path")" || ! inside_notebook "$root" "$(dirname -- "$path")" ||
+    ! (set -C && cat -- "$out" >"$path"); then
+    rm -f -- "$out" "$err"
+    die "cannot write $path"
+  fi
+  rm -f -- "$out" "$err"
 
   # A template without {{content}} would drop the text; keep it.
   if [[ $has_content != true && -n ${body//[[:space:]]/} ]]; then
+    safe_to_append "$root" "$path" || die "will not write outside the notebook: $path"
     printf '\n%s\n' "$body" >>"$path"
   fi
-  jq -cn --arg path "$path" --arg title "$title" '{path: $path, title: $title}'
+  jq -cn --arg path "$path" --arg title "$title" --argjson skipped $skipped \
+    '{path: $path, title: $title, commandsSkipped: $skipped}'
 }
 
 # --- daily -----------------------------------------------------------------
@@ -649,16 +601,14 @@ cmd_new() {
 cmd_daily() {
   need_one_notebook
   local root=${nb_paths[0]}
-  # The journal is written without zk, but an untrusted notebook is off as a
-  # whole: half a notebook working would be more confusing than safe.
-  need_trusted "$root"
   [[ -n ${text//[[:space:]]/} ]] || die "empty entry"
 
   local day file heading
   day=$(date +%F)
   heading=${title_label:-$day}
-  mkdir -p "$root/$journal_dir" || die "cannot create journal folder"
+  inside_notebook "$root" "$root/$journal_dir" && mkdir -p -- "$root/$journal_dir" || die "cannot create journal folder"
   file=$root/$journal_dir/$day.md
+  safe_to_append "$root" "$file" || die "will not write outside the notebook: $file"
 
   # Zettel writes the day's heading itself: the journal folder is a setting, and
   # zk would name a note in a folder outside its journal group differently.
@@ -689,27 +639,22 @@ cmd_daily() {
 # changed anything, so callers can say what they touched.
 ensure_line() {
   local file=$1 line=$2
+  [[ -L $file ]] && return 1
+  [[ -f $file ]] && { (($(stat -c %h -- "$file") == 1)) || return 1; }
   [[ -f $file ]] && grep -qxF -- "$line" "$file" && return 0
   if [[ -s $file && $(tail -c1 "$file" | od -An -c | tr -d ' ') != '\n' ]]; then printf '\n' >>"$file"; fi
   printf '%s\n' "$line" >>"$file" || return 1
   printf '%s\n' "${file##*/}"
 }
 
-# Notebooks get synced with git, Syncthing or a cloud folder. zk's index
-# (.zk/notebook.db) is per machine and breaks when two machines write it, so
-# it is kept out; and the journal, which two machines append to on the same
-# day, merges line by line in git instead of conflicting.
+# zk's index (.zk/notebook.db) is per machine and breaks when two machines
+# write it, so Syncthing is told to leave it out. How a notebook is synced
+# otherwise (git, a cloud folder) is the user's business; Zettel stays out.
 ensure_sync_files() {
   local root=$1
   {
-    if [[ ! -f $root/.gitignore ]] || ! grep -q 'notebook.db' "$root/.gitignore"; then
-      ensure_line "$root/.gitignore" "# zk's index is rebuilt on each machine; never sync it (added by Zettel)"
-    fi
-    ensure_line "$root/.gitignore" ".zk/notebook.db*"
     ensure_line "$root/.stignore" "// zk's index is rebuilt on each machine; never sync it (added by Zettel)" >/dev/null
     ensure_line "$root/.stignore" "/.zk/notebook.db*"
-    ensure_line "$root/.gitattributes" "*.md text eol=lf"
-    ensure_line "$root/.gitattributes" "journal/*.md merge=union"
   } | sort -u
 }
 
@@ -720,23 +665,22 @@ ensure_sync_files() {
 # existing table could not be done safely line by line).
 ensure_zk_compat() {
   local root=$1 tpl=$1/.zk/templates/journal.md cfg=$1/.zk/config.toml
-  if [[ -f $tpl && $(cat "$tpl") == '# {{title}}' ]]; then
-    printf '%s\n' "# {{format-date now '%Y-%m-%d'}}" >"$tpl" && echo "journal.md"
+  if [[ -f $tpl && ! -L $tpl && $(cat "$tpl") == '# {{title}}' ]]; then
+    zk_write "$root" templates/journal.md < <(printf '%s\n' "# {{format-date now '%Y-%m-%d'}}") && echo "journal.md"
   fi
-  if [[ -f $cfg ]] && ! grep -qE '^[[:space:]]*\[alias\]' "$cfg"; then
-    {
+  if [[ -f $cfg && ! -L $cfg ]] && ! grep -qE '^[[:space:]]*\[alias\]' "$cfg"; then
+    zk_write "$root" config.toml append < <(
       printf '\n[alias]\n'
       printf '%s\n' "# \`zk daily\` opens today's journal, the same file Zettel's Alt+Enter writes to."
       printf '%s\n' "daily = 'zk new --no-input \"\$ZK_NOTEBOOK_DIR/journal\"'"
-    } >>"$cfg" && echo "config.toml"
+    ) && echo "config.toml"
   fi
 }
 
 # Files sync tools leave behind when two machines changed the same note:
-# Syncthing, Dropbox, Nextcloud/ownCloud, rclone bisync, the OneDrive client,
-# and git merges that stopped half way.
+# Syncthing, Dropbox, Nextcloud/ownCloud, rclone bisync, the OneDrive client.
+# Found by name only; Zettel runs no sync tool (and no git) itself.
 # The file a conflict copy was made from, by each sync tool's naming rule.
-# A git conflict has no copy: the markers are in the file itself.
 conflict_original() {
   sed -E -e 's/\.sync-conflict-[^./]*//' -e 's/ \([^()/]*conflicted copy[^()/]*\)//' \
     -e 's/_conflict-[^./]*//' -e 's/\.conflict[0-9]+$//' -e 's/-safeBackup-[0-9]+//'
@@ -746,27 +690,23 @@ conflict_files() {
   local root=$1
   find "$root" \( -name .git -o -name .zk -o -name .stversions \) -prune -o -type f \( \
     -name '*.sync-conflict-*' -o -name "*conflicted copy*" -o -name '*_conflict-*' \
-    -o -name '*.conflict[0-9]*' -o -name '*-safeBackup-[0-9]*' \) -print 2>/dev/null | head -50
-  if [[ -d $root/.git ]] && command -v git >/dev/null 2>&1; then
-    git -C "$root" diff --name-only --diff-filter=U 2>/dev/null | sed "s|^|$root/|" | head -50
-  fi
+    -o -name '*.conflict[0-9]*' -o -name '*-safeBackup-[0-9]*' \) -print0 2>/dev/null | head -zn 50 |
+    while IFS= read -r -d '' f; do [[ $f == *[[:cntrl:]]* ]] || printf '%s\n' "$f"; done
 }
 
 do_init() {
   local root=$1
   if is_notebook "$root"; then
     # An existing notebook only gets what makes it safe to sync.
-    local touched was_trusted=false
-    notebook_trusted "$root" && was_trusted=true
-    touched=$({ ensure_sync_files "$root"; ensure_zk_compat "$root"; } | jq -Rsc 'split("\n") | map(select(. != ""))')
-    $was_trusted && trust_notebook "$root"
-    jq -cn --arg path "$root" --argjson t "$touched" --argjson trusted $was_trusted \
-      '{path: $path, created: false, updated: $t, trusted: $trusted}'
+    local touched
+    touched=$({ ensure_zk_compat "$root"; ensure_sync_files "$root"; } 2>/dev/null | jq -Rsc 'split("\n") | map(select(. != ""))')
+    jq -cn --arg path "$root" --argjson t "$touched" '{path: $path, created: false, updated: $t}'
     return
   fi
-  mkdir -p "$root/.zk/templates" "$root/inbox" "$root/journal" || die "cannot create $root"
-
-  cat >"$root/.zk/config.toml" <<'EOF'
+  [[ -e $root/.zk || -L $root/.zk ]] && die "cannot create $root/.zk"
+  mkdir -p -- "$root" && mkdir -- "$root/.zk" "$root/.zk/templates" && mkdir -p -- "$root/inbox" "$root/journal" ||
+    die "cannot create $root"
+  zk_write "$root" config.toml <<'EOF'
 # Notebook created by Zettel (lipchanskiy.zettel). Everything here is plain zk
 # configuration: https://zk-org.github.io/zk/config/config.html
 #
@@ -812,7 +752,7 @@ dead-link = "error"
 daily = 'zk new --no-input "$ZK_NOTEBOOK_DIR/journal"'
 EOF
 
-  cat >"$root/.zk/templates/default.md" <<'EOF'
+  zk_write "$root" templates/default.md <<'EOF'
 # {{title}}
 
 {{content}}
@@ -820,18 +760,15 @@ EOF
 
   # Zettel writes the day's heading itself; this template is for zk and its
   # editor plugins (`zk daily`), which make the day's note without a title.
-  cat >"$root/.zk/templates/journal.md" <<'EOF'
+  zk_write "$root" templates/journal.md <<'EOF'
 # {{format-date now '%Y-%m-%d'}}
 EOF
 
   ensure_sync_files "$root" >/dev/null
-  # Zettel wrote every file in .zk just now.
-  trust_notebook "$root"
-
   if command -v zk >/dev/null 2>&1; then
-    zk index --notebook-dir "$root" --quiet >/dev/null 2>&1
+    zk_in "$root" index --notebook-dir "$root" --quiet >/dev/null 2>&1
   fi
-  jq -cn --arg path "$root" '{path: $path, created: true, trusted: true}'
+  jq -cn --arg path "$root" '{path: $path, created: true}'
 }
 
 cmd_init() {
@@ -882,7 +819,8 @@ read_config() {
     (if type == "object" then . else {} end) as $c
     | {
         notebooks: (if ($c.notebooks | type) == "array" and ($c.notebooks | length) > 0
-          then [ $c.notebooks[] | if type == "string" then {name: (split("/") | map(select(. != "")) | last), path: .} else {name, path} end ]
+          then [ $c.notebooks[] | if type == "string" then {name: (split("/") | map(select(. != "")) | last), path: .}
+                 else {name, path} + (if .allowCommands == true then {allowCommands: true} else {} end) end ]
           else [{name: "Notes", path: "~/Notes"}] end),
         defaultNotebook: ($c.defaultNotebook // ""),
         inboxFolder: (if ($c.inboxFolder | type) == "string" then $c.inboxFolder else "inbox" end),
@@ -898,7 +836,7 @@ read_config() {
 # values. Comments of your own are not kept: edit this template instead.
 write_config() {
   local c=$1 notebooks
-  notebooks=$(jq -r '.notebooks | map("    " + ({name, path} | tojson)) | join(",\n")' <<<"$c")
+  notebooks=$(jq -r '.notebooks | map("    " + ({name, path} + (if .allowCommands == true then {allowCommands: true} else {} end) | tojson)) | join(",\n")' <<<"$c")
   replace_file "$CONFIG_FILE" <<EOF || die "cannot write $CONFIG_FILE"
 // Zettel settings. Changes apply as soon as you save; no restart needed.
 // Open this file from the Zettel window with Ctrl+, (Ctrl+comma).
@@ -910,6 +848,14 @@ write_config() {
   // Notebooks Zettel searches and writes to. Each is a folder of Markdown notes
   // managed by zk (https://zk-org.github.io/zk/). Paths may start with ~.
   // To add one and create it if needed: zettel notebook add NAME PATH
+  //
+  // A notebook's zk settings and templates can run commands ([alias], [tool],
+  // {{sh "..."}} in a template). Zettel never lets them run, so a notebook
+  // from sync, git or someone else can't do anything to your computer. For a
+  // notebook of your own whose templates use {{sh}}, add "allowCommands": true
+  // to its entry, e.g. { "name": "Notes", "path": "~/Notes", "allowCommands": true }.
+  // Everything in that notebook's .zk folder can then run as you: only for
+  // notebooks nobody else can change.
   "notebooks": [
 $notebooks
   ],
@@ -1129,6 +1075,5 @@ init) cmd_init ;;
 notebook) cmd_notebook ;;
 config) cmd_config ;;
 setup) cmd_setup ;;
-trust) cmd_trust ;;
-*) die "usage: zettel status|search|types|new|daily|init|notebook|config|setup|trust" ;;
+*) die "usage: zettel status|search|types|new|daily|init|notebook|config|setup" ;;
 esac

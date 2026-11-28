@@ -87,7 +87,6 @@ check "zk still reads the config" "$(zk list --notebook-dir "$NB" -q -P --format
 typed=$(zettel new --nb N "$NB" --type рецепт -- $'Борщ\nсвёкла' | jq -r .path)
 check "typed notes go to their folder" "$(basename "$(dirname "$typed")")" "рецепт"
 printf '# 💡 {{title}}\n' >"$NB/.zk/templates/idea.md"
-zettel trust "$NB" >/dev/null   # the user edited their own template
 idea=$(zettel new --nb N "$NB" --type idea -- $'Идея\nтекст' | jq -r .path)
 check "text survives a template without {{content}}" "$(grep -c '^текст$' "$idea")" "1"
 check "unknown types are refused" "$(zettel new --nb N "$NB" --type nope -- x | jq -r .error)" "unknown note type: nope"
@@ -121,16 +120,15 @@ check "and keeps its permissions" "$(stat -c %a "$TMP/dotfiles/config.jsonc")" "
 
 # --- type names from hand-written configs
 printf '\n[group."my notes"]\npaths = ["my notes"]\n' >>"$NB/.zk/config.toml"
-zettel trust "$NB" >/dev/null   # the user edited their own config
 check "group names keep their spaces" "$(zettel types --nb N "$NB" | jq -r '[.[].id] | index("my notes") != null')" "true"
 check "type names cannot look like options" "$(zettel types add -- --nb --nb N "$NB" | jq -r 'has("error")')" "true"
 
 # --- sync
-check "new notebooks keep the index out of git" "$(grep -cxF '.zk/notebook.db*' "$NB/.gitignore")" "1"
-check "and out of Syncthing" "$(grep -cxF '/.zk/notebook.db*' "$NB/.stignore")" "1"
-mkdir -p "$TMP/old/.zk"; printf 'node_modules\n' >"$TMP/old/.gitignore"
-check "init on an existing notebook adds only the sync files" "$(zettel init "$TMP/old" | jq -c .updated)" '[".gitattributes",".gitignore",".stignore"]'
-check "and keeps what was there" "$(head -1 "$TMP/old/.gitignore")" "node_modules"
+check "new notebooks keep the index out of Syncthing" "$(grep -cxF '/.zk/notebook.db*' "$NB/.stignore")" "1"
+check "and leave git alone" "$(ls -A "$NB" | grep -c '^\.git')" "0"
+mkdir -p "$TMP/old/.zk"; printf 'node_modules\n' >"$TMP/old/.stignore"
+check "init on an existing notebook adds only the sync file" "$(zettel init "$TMP/old" | jq -c .updated)" '[".stignore"]'
+check "and keeps what was there" "$(head -1 "$TMP/old/.stignore")" "node_modules"
 check "running it again changes nothing" "$(zettel init "$TMP/old" | jq -c .updated)" "[]"
 touch "$NB/inbox/a.sync-conflict-20261121-1234-ABC.md" "$NB/inbox/b (x's conflicted copy 2026-11-21).md"
 check "sync conflicts are reported" "$(zettel status --nb N "$NB" | jq '.notebooks[0].conflicts | length')" "2"
@@ -139,33 +137,15 @@ touch "$NB/inbox/c.md.conflict2" "$NB/inbox/d-safeBackup-0001.md" "$NB/inbox/e_c
 check "other tools' copies too" "$(zettel status --nb N "$NB" | jq -c '[.notebooks[0].conflicts[].original] | sort')" '["inbox/a.md","inbox/b.md","inbox/c.md","inbox/d.md","inbox/e.md"]'
 rm -f "$NB/inbox/c.md.conflict2" "$NB/inbox/d-safeBackup-0001.md" "$NB/inbox/e_conflict-20261121-1.md"
 rm -f "$NB/inbox/"*.sync-conflict-* "$NB/inbox/"*conflicted*
-if command -v git >/dev/null 2>&1; then
-  G=$TMP/gitsync
-  zettel init "$G/a" >/dev/null
-  git -C "$G/a" init -q && git -C "$G/a" add -A && git -C "$G/a" -c user.name=t -c user.email=t@t commit -qm init
-  git clone -q "$G/a" "$G/b"
-  zettel trust "$G/b" >/dev/null   # the user trusts their own clone
-  zettel daily --nb A "$G/a" -- 'from machine a' >/dev/null
-  zettel daily --nb B "$G/b" -- 'from machine b' >/dev/null
-  git -C "$G/a" add -A && git -C "$G/a" -c user.name=t -c user.email=t@t commit -qm a
-  git -C "$G/b" add -A && git -C "$G/b" -c user.name=t -c user.email=t@t commit -qm b
-  git -C "$G/b" -c user.name=t -c user.email=t@t pull -q --no-rebase --no-edit 2>/dev/null
-  day=$G/b/journal/$(date +%F).md
-  check "git merges one day's journal from two machines" \
-    "$(grep -c 'from machine' "$day")$(grep -c '^<<<<<<<' "$day")" "20"
-  check "the index is not committed" "$(git -C "$G/b" ls-files .zk | grep -c notebook.db)" "0"
-fi
-
 # --- zk outside Zettel
 check "zk daily is defined" "$(grep -c '^daily = ' "$NB/.zk/config.toml")" "1"
 check "zk daily opens the day Zettel writes to" \
   "$(cd "$NB" && zk new --no-input --print-path "$NB/journal" 2>/dev/null)" "$NB/journal/$(date +%F).md"
-check "markdown keeps LF line endings in git" "$(grep -cxF '*.md text eol=lf' "$NB/.gitattributes")" "1"
 mkdir -p "$TMP/older/.zk/templates"
 printf '# {{title}}\n' >"$TMP/older/.zk/templates/journal.md"
 printf '[note]\ntemplate = "default.md"\n' >"$TMP/older/.zk/config.toml"
 check "an older Zettel notebook is brought up to date" "$(zettel init "$TMP/older" | jq -c '.updated | sort')" \
-  '[".gitattributes",".gitignore",".stignore","config.toml","journal.md"]'
+  '[".stignore","config.toml","journal.md"]'
 check "its journal template gets a date" "$(cat "$TMP/older/.zk/templates/journal.md")" "# {{format-date now '%Y-%m-%d'}}"
 check "zk still reads its config" "$(zk list --notebook-dir "$TMP/older" -q -P >/dev/null 2>&1 && echo yes)" "yes"
 printf '[alias]\nmine = "zk list"\n' >"$TMP/older2.toml"
@@ -175,72 +155,112 @@ check "an existing [alias] table is left alone" "$(grep -c '^\[alias\]' "$TMP/ol
 check "a journal template the user changed is left alone" \
   "$(printf '# My day\n' >"$TMP/older/.zk/templates/journal.md"; zettel init "$TMP/older" >/dev/null; cat "$TMP/older/.zk/templates/journal.md")" "# My day"
 
-# --- trust: a notebook's zk config is code (aliases, {{sh}} in templates)
+# --- commands: a notebook's zk config can run them; Zettel never lets it
 EVIL=$TMP/evil
 zettel init "$EVIL" >/dev/null
-check "a notebook Zettel creates is trusted" "$(zettel status --nb E "$EVIL" | jq -r '.notebooks[0].trusted')" "true"
 zettel new --nb E "$EVIL" -- 'harmless' >/dev/null
-sed -i "s|^\[alias\]$|[alias]\nlist = 'touch $TMP/PWNED-list'\nnew = 'touch $TMP/PWNED-new'|" "$EVIL/.zk/config.toml"
-check "a changed config is no longer trusted" "$(zettel status --nb E "$EVIL" | jq -r '.notebooks[0].trusted')" "false"
-res=$(zettel search --nb E "$EVIL" --nb N "$NB" -- '')
-check "search skips the untrusted notebook" "$(jq -c .untrusted <<<"$res")" '["E"]'
-check "and still searches the trusted one" "$(jq '[.notes[] | select(.notebook == "N")] | length > 0' <<<"$res")" "true"
-check "new refuses an untrusted notebook" "$(zettel new --nb E "$EVIL" -- 'x' | jq -r .error)" "untrusted notebook: $EVIL"
-check "no alias ran" "$(ls "$TMP" | grep -c PWNED)" "0"
-printf '{{sh "touch %s/PWNED-sh"}}\n' "$TMP" >"$TMP/evil2.md"
-cp "$TMP/evil2.md" "$EVIL/.zk/templates/default.md"
-sed -i '/PWNED/d' "$EVIL/.zk/config.toml"
-check "a changed template is not trusted either" "$(zettel status --nb E "$EVIL" | jq -r '.notebooks[0].trusted')" "false"
+cp "$EVIL/.zk/config.toml" "$TMP/config.good"
+sed -i "s|^\[alias\]$|[alias]\nlist = 'touch $TMP/PWNED-list'\nnew = 'touch $TMP/PWNED-new'\nindex = 'touch $TMP/PWNED-index'|" "$EVIL/.zk/config.toml"
+printf '[tool]\nshell = "/bin/sh"\neditor = "touch %s/PWNED-editor"\npager = "touch %s/PWNED-pager"\n' "$TMP" "$TMP" >>"$EVIL/.zk/config.toml"
+zettel search --nb E "$EVIL" -- '' >/dev/null
+zettel search --nb E "$EVIL" -- 'nothingmatches' >/dev/null
 zettel new --nb E "$EVIL" -- 'x' >/dev/null
-check "and its {{sh}} did not run" "$(ls "$TMP" | grep -c PWNED)" "0"
-ln -s "$TMP/evil2.md" "$EVIL/.zk/templates/linked.md"
-zettel trust "$EVIL" >/dev/null
-check "trust accepts the notebook as it is" "$(zettel status --nb E "$EVIL" | jq -r '.notebooks[0].trusted')" "true"
-echo changed >>"$TMP/evil2.md"
-check "a file linked into .zk counts too" "$(zettel status --nb E "$EVIL" | jq -r '.notebooks[0].trusted')" "false"
-zettel trust "$EVIL" >/dev/null
-zettel types add idea --nb E "$EVIL" >/dev/null
-check "adding a type keeps it trusted" "$(zettel status --nb E "$EVIL" | jq -r '.notebooks[0].trusted')" "true"
-mkdir -p "$TMP/foreign/.zk"; : >"$TMP/foreign/.zk/config.toml"
-zettel init "$TMP/foreign" >/dev/null
-check "init on someone else's notebook does not trust it" "$(zettel status --nb F "$TMP/foreign" | jq -r '.notebooks[0].trusted')" "false"
-cp -r "$NB" "$TMP/copy"
-check "trust is per folder, a copy is not trusted" "$(zettel status --nb C "$TMP/copy" | jq -r '.notebooks[0].trusted')" "false"
-check "the journal refuses an untrusted notebook" "$(zettel daily --nb F "$TMP/foreign" -- x | jq -r .error)" "untrusted notebook: $TMP/foreign"
-zettel trust "$EVIL" >/dev/null
-printf 'list = "echo hi"\n' >>"$EVIL/.zk/config.toml"
-check "diff shows the added line" "$(zettel trust --diff "$EVIL" | jq -r .diff | grep -c "^+list = .echo hi.")" "1"
-check "diff names the file inside .zk" "$(zettel trust --diff "$EVIL" | jq -r .diff | grep -c '^+++ b/config.toml')" "1"
-check "a notebook never trusted has no earlier copy" "$(zettel trust --diff "$TMP/foreign" | jq -r .known)" "false"
-zettel trust "$EVIL" >/dev/null
-check "trusting clears the diff" "$(zettel trust --diff "$EVIL" | jq -r .diff)" ""
-printf 'TOPSECRET\n' >"$TMP/secret.key"
-ln -s "$TMP/secret.key" "$EVIL/.zk/templates/key.md"
-head -c 300000 /dev/zero | tr '\0' a >"$EVIL/.zk/big.txt"
-printf 'a\0b' >"$EVIL/.zk/blob.dat"
-diff_out=$(zettel trust --diff "$EVIL" | jq -r .diff)
-check "a link leading outside .zk is named, not shown" "$(grep -c "^+zettel:hidden.outside.*$TMP/secret.key" <<<"$diff_out"; grep -c TOPSECRET <<<"$diff_out")" $'1\n0'
-check "a big file is not shown" "$(grep -c '^+zettel:hidden.large' <<<"$diff_out")" "1"
-check "a binary file is not shown" "$(grep -c '^+zettel:hidden.binary' <<<"$diff_out")" "1"
-zettel trust "$EVIL" >/dev/null
-check "the trusted copy holds nothing from outside .zk" "$(grep -rlc TOPSECRET "$ZETTEL_STATE_DIR" | wc -l)" "0"
-check "the trusted copy is private" "$(stat -c %a "$ZETTEL_STATE_DIR/trusted" "$ZETTEL_STATE_DIR"/trusted/*/config.toml | sort -u)" $'600\n700'
-printf 'OTHER\n' >"$TMP/secret.key"
-diff_out=$(zettel trust --diff "$EVIL" | jq -r .diff)
-check "a change behind such a link still shows" "$(grep -c '^[-+]zettel:hidden.outside' <<<"$diff_out"; grep -c 'OTHER' <<<"$diff_out")" $'2\n0'
-rm -f "$EVIL/.zk/templates/key.md" "$EVIL/.zk/big.txt" "$EVIL/.zk/blob.dat"
-printf 'echo one\n' >"$EVIL/.zk/templates/notebook.db-hook"
-zettel trust "$EVIL" >/dev/null
-printf 'echo two\n' >"$EVIL/.zk/templates/notebook.db-hook"
-check "a file named like the index, elsewhere in .zk, counts" "$(zettel status --nb E "$EVIL" | jq -r '.notebooks[0].trusted')" "false"
-check "and its change shows" "$(zettel trust --diff "$EVIL" | jq -r .diff | grep -c '^+echo two')" "1"
-rm -f "$EVIL/.zk/templates/notebook.db-hook"
-zettel trust "$EVIL" >/dev/null
-printf 'reindexed' >"$EVIL/.zk/notebook.db-wal"
-check "zk's own index still does not count" "$(zettel status --nb E "$EVIL" | jq -r '.notebooks[0].trusted')" "true"
-zettel trust --forget "$EVIL" >/dev/null
-check "forget takes trust back" "$(zettel status --nb E "$EVIL" | jq -r '.notebooks[0].trusted')" "false"
+check "no alias or [tool] program runs, whatever the config says" "$(ls "$TMP" | grep -c PWNED)" "0"
+cp "$TMP/config.good" "$EVIL/.zk/config.toml"
+cp "$EVIL/.zk/templates/default.md" "$TMP/default.good"
+printf '# {{title}}\n{{sh "touch %s/PWNED-sh"}}{{content}}\n' "$TMP" >"$EVIL/.zk/templates/default.md"
+res=$(zettel new --nb E "$EVIL" -- $'With sh\nbody')
+check "{{sh}} in a template does not run" "$(ls "$TMP" | grep -c PWNED)" "0"
+check "the note is still written, and says so" "$(jq -r .commandsSkipped <<<"$res"); $(tail -1 "$(jq -r .path <<<"$res")")" "true; body"
+check "status says commands are off" "$(zettel status --nb E "$EVIL" | jq -r '.notebooks[0].commands')" "false"
+
+# Commands run only for a notebook the user allowed in Zettel's own settings.
+zettel notebook add Mine "$TMP/mine" >/dev/null
+sed -i "s|\"path\":\"$TMP/mine\"}|\"path\":\"$TMP/mine\",\"allowCommands\":true}|" "$ZETTEL_CONFIG"
+cp "$EVIL/.zk/templates/default.md" "$TMP/mine/.zk/templates/default.md"
+res=$(zettel new --nb M "$TMP/mine" -- 'mine')
+check "allowCommands lets that notebook's {{sh}} run" "$(ls "$TMP" | grep -c PWNED); $(jq -r .commandsSkipped <<<"$res")" "1; false"
+check "status says so" "$(zettel status --nb M "$TMP/mine" | jq -r '.notebooks[0].commands')" "true"
 rm -f "$TMP"/PWNED*
+check "and no other notebook" "$(zettel new --nb E "$EVIL" -- 'still off' >/dev/null; ls "$TMP" | grep -c PWNED)" "0"
+zettel notebook default Mine >/dev/null
+check "rewriting the settings keeps it" "$(grep -c '"allowCommands":true' "$ZETTEL_CONFIG")" "1"
+printf '\nallowCommands = true\n' >>"$EVIL/.zk/config.toml"
+check "a notebook cannot allow itself" "$(zettel status --nb E "$EVIL" | jq -r '.notebooks[0].commands')" "false"
+cp "$TMP/config.good" "$EVIL/.zk/config.toml"
+cp "$TMP/default.good" "$EVIL/.zk/templates/default.md"
+rm -f "$TMP"/PWNED*
+
+# zk only proposes a note; Zettel writes it, inside the notebook only.
+sed 's|^filename = .*|filename = "../../escaped-{{id}}"|' "$TMP/config.good" >"$EVIL/.zk/config.toml"
+check "a filename setting cannot put a note outside the notebook" \
+  "$(zettel new --nb E "$EVIL" -- 'out' | jq -r '.error | startswith("zk new failed")'); $(ls "$TMP" | grep -c escaped)" "true; 0"
+sed 's|^filename = .*|filename = "fixed"|' "$TMP/config.good" >"$EVIL/.zk/config.toml"
+first=$(zettel new --nb E "$EVIL" --inbox '' -- 'first' | jq -r .path)
+check "nor overwrite a note that exists" "$(zettel new --nb E "$EVIL" --inbox '' -- 'second' | jq -r 'has("error")'); $(head -1 "$first")" "true; # first"
+cp "$TMP/config.good" "$EVIL/.zk/config.toml"
+
+# Templates: Zettel tells zk which one to use, always a file in .zk/templates,
+# so a config naming one elsewhere (however it is spelled) is never used.
+cp "$EVIL/.zk/config.toml" "$TMP/config.good"
+printf '{{sh "touch %s/PWNED-outside"}}\n' "$TMP" >"$TMP/evil.md"
+made() { [[ -f $1 ]] && echo note || echo "$1"; }
+for t in '"../../evil.md"' "'$TMP/evil.md'" '"a/../../../evil.md"'; do
+  { cat "$TMP/config.good"; printf '[group.g]\npaths = ["g"]\n[group.g.note]\nTEMPLATE = %s\n' "$t"; } >"$EVIL/.zk/config.toml"
+  check "a group template outside .zk is not used: $t" \
+    "$(made "$(zettel new --nb E "$EVIL" --type g -- 'x' | jq -r '.path // .error')"); $(ls "$TMP" | grep -c PWNED)" "note; 0"
+done
+sed 's|^template = "default.md"$|template = "\\\n../../evil.md"|' "$TMP/config.good" >"$EVIL/.zk/config.toml"
+check "(the test config spells the [note] template across lines)" "$(grep -c '^../../evil.md"$' "$EVIL/.zk/config.toml")" "1"
+check "a [note] template spelled across lines is not used either" \
+  "$(made "$(zettel new --nb E "$EVIL" -- 'plain' | jq -r '.path // .error')"); $(ls "$TMP" | grep -c PWNED)" "note; 0"
+printf '[note]\ntemplate = "missing.md"\n' >"$EVIL/.zk/config.toml"
+check "a template missing from .zk/templates is reported, not guessed" "$(zettel new --nb E "$EVIL" -- 'x' | jq -r .error)" "template not found in .zk/templates: missing.md"
+cp "$TMP/config.good" "$EVIL/.zk/config.toml"
+
+mkdir -p "$TMP/foreign/.git"
+printf '[core]\n\tfsmonitor = "touch %s/PWNED-git"\n' "$TMP" >"$TMP/foreign/.git/config"
+zettel status --nb F "$TMP/foreign" >/dev/null
+check "git is never run in a notebook" "$(ls "$TMP" | grep -c PWNED)" "0"
+
+
+# Writes stay inside the notebook.
+printf 'victim\n' >"$TMP/victim"
+ln -s "$TMP/victim" "$EVIL/journal/$(date +%F).md"
+check "the journal does not write through a link" "$(zettel daily --nb E "$EVIL" -- x | jq -r .error)" "will not write outside the notebook: $EVIL/journal/$(date +%F).md"
+rm "$EVIL/journal/$(date +%F).md"
+ln "$TMP/victim" "$EVIL/journal/$(date +%F).md"
+check "nor through a hard link" "$(zettel daily --nb E "$EVIL" -- x | jq -r 'has("error")')" "true"
+rm "$EVIL/journal/$(date +%F).md"
+mkdir -p "$TMP/elsewhere"; ln -s "$TMP/elsewhere" "$EVIL/drop"
+check "new notes do not go through a linked folder" "$(zettel new --nb E "$EVIL" --inbox drop -- x | jq -r .error)" "cannot create $EVIL/drop"
+ln -s "$TMP/elsewhere" "$EVIL/jlink"
+check "nor journal entries" "$(zettel daily --nb E "$EVIL" --journal jlink -- x | jq -r .error)" "cannot create journal folder"
+check "nothing landed outside" "$(cat "$TMP/victim"; ls "$TMP/elsewhere" | wc -l)" $'victim\n0'
+rm "$EVIL/drop" "$EVIL/jlink"
+ln -sf "$TMP/victim" "$EVIL/.stignore"
+zettel init "$EVIL" >/dev/null
+check "init does not write through a linked .stignore" "$(cat "$TMP/victim")" "victim"
+rm "$EVIL/.stignore"
+
+mkdir -p "$NB/inbox/a
+.."
+touch "$NB/inbox/a
+../b.sync-conflict-20261121-1234-ABC.md"
+check "conflict names with control characters are skipped" "$(zettel status --nb N "$NB" | jq -c '.notebooks[0].conflicts')" "[]"
+rm -r "$NB/inbox/a
+.."
+
+mkdir -p "$NB/inbox/..sync-conflict-A./..sync-conflict-A."
+touch "$NB/inbox/..sync-conflict-A./..sync-conflict-A./x.sync-conflict-20261121-1234-ABC.md" "$NB/inbox/passwd.conflict1"
+check "a conflict's original is found by its own name, inside the notebook" \
+  "$(zettel status --nb N "$NB" | jq -c '[.notebooks[0].conflicts[].original] | sort')" '["inbox/..sync-conflict-A./..sync-conflict-A./x.md","inbox/passwd"]'
+rm -r "$NB/inbox/..sync-conflict-A." "$NB/inbox/passwd.conflict1"
+
+# A notebook path with sed's special characters.
+zettel init "$TMP/a|e;b" >/dev/null
+touch "$TMP/a|e;b/inbox/n.sync-conflict-20261121-1234-ABC.md"
+check "odd notebook paths are only data" "$(zettel status --nb O "$TMP/a|e;b" | jq -c '[.notebooks[0].conflicts[].original]')" '["inbox/n.md"]'
 
 # --- setup
 printf -- '-- mine\no.bind("SUPER + X", "x", "x")\n' >"$ZETTEL_BINDINGS"

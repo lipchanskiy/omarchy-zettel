@@ -108,11 +108,10 @@ A notebook in the settings whose folder does not exist yet, or is empty, is crea
 
 Zettel has no sync of its own and needs none: a notebook is a folder, so anything that syncs folders works. What Zettel does is make that safe:
 
-- **zk's index stays out.** `.zk/notebook.db` is a database each computer builds for itself; synced between two machines it breaks. New notebooks come with a `.gitignore` and a `.stignore` that leave it out, and zk rebuilds it on its own wherever it is missing.
-- **The journal merges.** Two computers adding to the same day's journal is normal. A `.gitattributes` line makes git combine both sets of entries instead of stopping on a conflict.
-- **Conflicts are not silent.** When a sync tool keeps two versions of a note side by side (`*.sync-conflict-*`, `* (… conflicted copy …)`, `*.conflict1`, …) or a git merge stopped half way, the bottom of the Zettel window says so and names the file. See [below](#if-a-conflict-shows-up).
+- **zk's index stays out.** `.zk/notebook.db` is a database each computer builds for itself; synced between two machines it breaks. New notebooks come with a `.stignore` that leaves it out of Syncthing, and zk rebuilds it on its own wherever it is missing. For other tools, exclude it as shown below.
+- **Conflicts are not silent.** When a sync tool keeps two versions of a note side by side (`*.sync-conflict-*`, `* (… conflicted copy …)`, `*.conflict1`, …), the bottom of the Zettel window says so and names the file. See [below](#if-a-conflict-shows-up).
 
-A notebook made before Zettel knew about sync, or made with zk directly, gets the same files with `zettel init PATH`. It adds only what is missing and leaves your own lines alone.
+Zettel only looks at file names for this. It never runs a sync tool, and never runs git. A notebook made with zk directly gets the `.stignore` with `zettel init PATH`, which adds only what is missing and leaves your own lines alone.
 
 ### Syncthing
 
@@ -127,22 +126,7 @@ Open http://127.0.0.1:8384 on both computers, add each one as a device of the ot
 
 ### git
 
-Gives you history and an off-site copy, and is a good fit if you already use GitHub or similar. Once, on the first computer:
-
-```bash
-cd ~/Notes
-git init && git add -A && git commit -m "Notes"
-gh repo create notes --private --source . --push     # or any private remote
-```
-
-On the other computer, `git clone` it to the same place. Then sync whenever you like:
-
-```bash
-git -C ~/Notes pull --rebase && git -C ~/Notes add -A && \
-  (git -C ~/Notes commit -qm "Notes from $(hostname)" || true) && git -C ~/Notes push
-```
-
-Put that in an alias, a script on a shortcut, or a systemd timer. Zettel does not run git for you.
+A notebook is an ordinary folder, so you can keep it in git and sync it however you like. Zettel leaves git entirely to you: it writes no git files and runs no git commands. Add `.zk/notebook.db*` to your `.gitignore` so the index stays out.
 
 ### Dropbox, Nextcloud, Google Drive, OneDrive
 
@@ -175,7 +159,7 @@ In Zettel, both files are marked with ⚠ in the list, and the preview says whic
 2. Move whatever you want to keep from the copy into the original.
 3. Delete the copy.
 
-The warning disappears once the copy is gone. Zettel never merges or deletes anything on its own. For a git merge that stopped half way, Ctrl+K opens the file with the conflict markers; fix it and commit as usual.
+The warning disappears once the copy is gone. Zettel never merges or deletes anything on its own.
 
 ## Using your notes elsewhere
 
@@ -187,9 +171,9 @@ A Zettel notebook is an ordinary [zk](https://github.com/zk-org/zk) notebook: Ma
 
 Journal entries written by hand follow the same shape as Zettel's, `- 14:05 what happened`, one file per day in `journal/`. Note types are zk groups, so `zk new recipe` puts a note in the `recipe` folder with its template, as `/recipe` does in Zettel.
 
-Get the files there with any of the ways in [Syncing between computers](#syncing-between-computers). Notebooks keep Markdown files with LF line endings in git, so a Windows editor does not turn every line of a note into a change.
+Get the files there with any of the ways in [Syncing between computers](#syncing-between-computers).
 
-A notebook Zettel created before these conventions existed gets them, along with the sync files, from `zettel init PATH`: today's-journal alias, a dated journal template for zk, and the line-ending rule. It changes only what is still as Zettel first wrote it.
+A notebook Zettel created before these conventions existed gets them, along with the `.stignore`, from `zettel init PATH`: today's-journal alias and a dated journal template for zk. It changes only what is still as Zettel first wrote it.
 
 ## Settings
 
@@ -218,25 +202,26 @@ To change the shortcut, edit the line Zettel added to `~/.config/hypr/bindings.l
 o.bind("SUPER + N", "Notes", { panel = "lipchanskiy.zettel" })
 ```
 
-### Trusting a notebook
+### Commands in notebooks
 
-zk runs commands written in a notebook's own settings: an `[alias]` in `.zk/config.toml` can replace a zk command, `[tool]` names the programs zk starts, and templates can call `{{sh}}`. A notebook that arrives through sync, git or an archive could carry such a command, and Zettel calls zk every time the window opens.
+zk can run commands written in a notebook's own settings: an `[alias]` in `.zk/config.toml` can replace a zk command, `[tool]` names programs zk starts, and a template can call `{{sh "..."}}`. A notebook that arrives through sync, git or an archive could carry such a command, and Zettel calls zk every time the window opens.
 
-So Zettel uses a notebook only while its `.zk` folder is exactly as you last trusted it. Notebooks Zettel creates, and changes Zettel itself makes (a new note type, `zettel init`), are trusted on the spot. When anything else in `.zk` changes, whether you edited a template or the change came from another machine, the window shows what changed, line by line, before doing anything with that notebook:
+So Zettel never lets them run. zk runs all of these through one shell, and takes it first from the `ZK_SHELL` environment variable; Zettel sets that to `false` whenever it calls zk. Aliases, `[tool]` programs and `{{sh}}` then do nothing, whatever the notebook's settings say. A template with `{{sh}}` still makes the note, without the command's output, and Zettel tells you so.
 
-| Key | Does |
-|---|---|
-| Enter | Open the notebook's settings in your editor |
-| Ctrl+Enter | Trust the notebook as it is now |
-| Esc | Not now: the notebook stays off (no search, no new notes, no journal) and the window asks again next time |
+Two more rules hold for every notebook:
 
-From a terminal: `zettel trust --diff PATH` shows the changes, `zettel trust PATH` trusts them, and `zettel trust --forget PATH` takes trust back.
+- **Notes are written by Zettel.** zk only proposes the new note's name and text (`zk new --dry-run`); Zettel checks that the file is new, inside the notebook and not behind a link, and writes it. A `filename` setting cannot put a note anywhere else. Journal entries are written by Zettel too, with the same checks.
+- **Templates come from `.zk/templates`.** Zettel tells zk which template to use, always a plain file there. A config naming one anywhere else (`../`, an absolute path) is not followed: zk would copy that file, whatever it is, into a note that sync then carries off. If the template is missing, Zettel says so instead of making the note.
 
-Trust is kept per folder on this computer, in `~/.local/state/zettel/`. Each computer that syncs the notebook asks once on its own.
+For a notebook of your own whose templates use `{{sh}}`, allow its commands in Zettel's settings:
 
-Trust covers the `.zk` folder only, apart from zk's own index (`.zk/notebook.db` and its `-wal`, `-shm` and `-journal` files), which changes all the time. If your settings run a script kept elsewhere, say an alias that calls `scripts/sync.sh`, Zettel shows that call when you trust it but does not watch the script itself: anyone who can change the script can change what the alias does. Keep such scripts inside `.zk`, where every change asks again.
+```jsonc
+"notebooks": [
+  { "name": "Notes", "path": "~/Notes", "allowCommands": true }
+]
+```
 
-To show what changed, Zettel keeps a copy of the trusted `.zk` there, readable only by you. It holds just the text files inside `.zk`. A link leading outside the notebook, a binary file or a file over 256 KB is neither copied nor shown: the copy notes only its fingerprint, so a change to it still shows up.
+Only Zettel's settings file can allow this, never anything inside a notebook. Everything in that notebook's `.zk` folder can then run commands as you, so allow it only for notebooks nobody else can change. The bottom of the window lists the notebooks whose commands are allowed. zk itself, run by hand in a terminal or by your editor, is not affected by any of this.
 
 ## The `zettel` command
 
@@ -251,9 +236,6 @@ zettel config                            # create the settings file if missing, 
 zettel setup                             # bind the shortcut and link the command
 zettel setup --remove                    # undo both
 zettel init PATH                         # create a notebook, or bring an existing one up to date
-zettel trust PATH                        # trust a notebook's .zk settings as they are now
-zettel trust --diff PATH                 # what changed in .zk since it was trusted
-zettel trust --forget PATH               # stop trusting a notebook
 zettel types --nb NAME PATH              # note types of a notebook
 zettel types add TYPE --nb NAME PATH     # add a note type
 zettel search --nb NAME PATH -- QUERY    # search (repeat --nb for several notebooks)
@@ -273,7 +255,6 @@ For anything beyond this, use [zk](https://zk-org.github.io/zk/) itself: `zk lis
 | The shortcut | `~/.config/hypr/bindings.lua` |
 | The `zettel` command | `~/.local/bin/zettel`, a link into the plugin |
 | First-run record | `~/.local/state/zettel/setup.json` |
-| Trusted notebooks | `~/.local/state/zettel/trusted.json` and `trusted/`, a private copy of the text files in each trusted `.zk` |
 | The plugin | `~/.config/omarchy/plugins/lipchanskiy.zettel/` |
 
 ## Update and uninstall
