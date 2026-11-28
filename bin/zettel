@@ -163,14 +163,22 @@ need_one_notebook() {
 STATE_DIR=${ZETTEL_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/zettel}
 TRUST_FILE=$STATE_DIR/trusted.json
 
-# One hash over every file zk reads from the notebook's .zk folder (config,
-# templates, anything added later), following symlinks; only zk's own index is
-# left out. File names are part of the hash, so adding a file changes it too.
+# Every file in a .zk folder (config, templates, anything added later),
+# following symlinks, NUL-separated and sorted. Only zk's own index is left
+# out, and only by its exact paths at the top of .zk: it changes on every
+# reindex, but a file elsewhere that merely shares its name is checked.
+zk_files() {
+  (cd "$1" && find -L . \( -path ./notebook.db -o -path ./notebook.db-wal \
+    -o -path ./notebook.db-shm -o -path ./notebook.db-journal \) -prune \
+    -o -type f -print0 2>/dev/null | LC_ALL=C sort -z)
+}
+
+# One hash over those files. File names are part of the hash, so adding a file
+# changes it too.
 notebook_hash() {
   local dir=$1/.zk
   [[ -d $dir ]] || return 1
-  (cd "$dir" && find -L . -type f ! -name 'notebook.db*' -print0 2>/dev/null |
-    LC_ALL=C sort -z | xargs -0r sha256sum --) | sha256sum | cut -d' ' -f1
+  (cd "$dir" && zk_files . | xargs -0r sha256sum --) | sha256sum | cut -d' ' -f1
 }
 
 notebook_key() { realpath -m -- "$1"; }
@@ -202,7 +210,7 @@ render_view() (
       [[ $reason == outside ]] || real=""
       printf 'zettel:hidden\t%s\t%s\t%s\n' "$reason" "$(sha256sum -- "$zk/$f" | cut -c1-12)" "$real" >"$out/$f" || exit 1
     fi
-  done < <(cd "$zk" && find -L . -type f ! -name 'notebook.db*' -print0 2>/dev/null | LC_ALL=C sort -z)
+  done < <(zk_files "$zk")
 )
 
 save_snapshot() {

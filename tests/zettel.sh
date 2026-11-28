@@ -229,6 +229,15 @@ printf 'OTHER\n' >"$TMP/secret.key"
 diff_out=$(zettel trust --diff "$EVIL" | jq -r .diff)
 check "a change behind such a link still shows" "$(grep -c '^[-+]zettel:hidden.outside' <<<"$diff_out"; grep -c 'OTHER' <<<"$diff_out")" $'2\n0'
 rm -f "$EVIL/.zk/templates/key.md" "$EVIL/.zk/big.txt" "$EVIL/.zk/blob.dat"
+printf 'echo one\n' >"$EVIL/.zk/templates/notebook.db-hook"
+zettel trust "$EVIL" >/dev/null
+printf 'echo two\n' >"$EVIL/.zk/templates/notebook.db-hook"
+check "a file named like the index, elsewhere in .zk, counts" "$(zettel status --nb E "$EVIL" | jq -r '.notebooks[0].trusted')" "false"
+check "and its change shows" "$(zettel trust --diff "$EVIL" | jq -r .diff | grep -c '^+echo two')" "1"
+rm -f "$EVIL/.zk/templates/notebook.db-hook"
+zettel trust "$EVIL" >/dev/null
+printf 'reindexed' >"$EVIL/.zk/notebook.db-wal"
+check "zk's own index still does not count" "$(zettel status --nb E "$EVIL" | jq -r '.notebooks[0].trusted')" "true"
 zettel trust --forget "$EVIL" >/dev/null
 check "forget takes trust back" "$(zettel status --nb E "$EVIL" | jq -r '.notebooks[0].trusted')" "false"
 rm -f "$TMP"/PWNED*

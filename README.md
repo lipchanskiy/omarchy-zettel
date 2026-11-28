@@ -234,6 +234,8 @@ From a terminal: `zettel trust --diff PATH` shows the changes, `zettel trust PAT
 
 Trust is kept per folder on this computer, in `~/.local/state/zettel/`. Each computer that syncs the notebook asks once on its own.
 
+Trust covers the `.zk` folder only, apart from zk's own index (`.zk/notebook.db` and its `-wal`, `-shm` and `-journal` files), which changes all the time. If your settings run a script kept elsewhere, say an alias that calls `scripts/sync.sh`, Zettel shows that call when you trust it but does not watch the script itself: anyone who can change the script can change what the alias does. Keep such scripts inside `.zk`, where every change asks again.
+
 To show what changed, Zettel keeps a copy of the trusted `.zk` there, readable only by you. It holds just the text files inside `.zk`. A link leading outside the notebook, a binary file or a file over 256 KB is neither copied nor shown: the copy notes only its fingerprint, so a change to it still shows up.
 
 ## The `zettel` command
