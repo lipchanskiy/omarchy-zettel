@@ -211,7 +211,8 @@ So Zettel never lets them run. zk runs all of these through one shell, and takes
 Two more rules hold for every notebook:
 
 - **Notes are written by Zettel.** zk only proposes the new note's name and text (`zk new --dry-run`); Zettel checks that the file is new, inside the notebook and not behind a link, and writes it. A `filename` setting cannot put a note anywhere else. Journal entries are written by Zettel too, with the same checks.
-- **Templates come from `.zk/templates`.** Zettel tells zk which template to use, always a plain file there. A config naming one anywhere else (`../`, an absolute path) is not followed: zk would copy that file, whatever it is, into a note that sync then carries off. If the template is missing, Zettel says so instead of making the note.
+- **Templates come from `.zk/templates`.** Zettel tells zk which template to use, always a plain file there. A config naming one anywhere else (`../`, an absolute path) is not followed: zk would copy that file, whatever it is, into a note that sync then carries off. `.zk` and `.zk/templates` must be real folders, not links, for the same reason. If the template is missing, Zettel says so instead of making the note.
+- **Nothing outside the notebook is read into it.** zk indexes a note that is a link by reading what it points at, so a note linking to a file outside the notebook (`idea.md -> ~/.ssh/id_ed25519`) would bring that file into zk's index and the window. Zettel leaves such a notebook out of search and new notes, and the bottom of the window names the link. Links to folders are fine: zk does not follow them.
 
 For a notebook of your own whose templates use `{{sh}}`, allow its commands in Zettel's settings:
 

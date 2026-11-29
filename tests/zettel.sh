@@ -257,6 +257,36 @@ check "a conflict's original is found by its own name, inside the notebook" \
   "$(zettel status --nb N "$NB" | jq -c '[.notebooks[0].conflicts[].original] | sort')" '["inbox/..sync-conflict-A./..sync-conflict-A./x.md","inbox/passwd"]'
 rm -r "$NB/inbox/..sync-conflict-A." "$NB/inbox/passwd.conflict1"
 
+# Nothing from outside the notebook gets into a note, its index or the window.
+mkdir -p "$TMP/secrets/sub"
+printf 'SECRETKEY\n' >"$TMP/secrets/id_rsa"; cp "$TMP/secrets/id_rsa" "$TMP/secrets/sub/x.md"
+leaked() { grep -rla SECRETKEY "$EVIL" | grep -vc '^$'; }
+mv "$EVIL/.zk/templates" "$TMP/templates.keep"; ln -s "$TMP/secrets" "$EVIL/.zk/templates"
+printf '[group.k]\npaths = ["k"]\n[group.k.note]\ntemplate = "id_rsa"\n' >>"$EVIL/.zk/config.toml"
+check "a linked .zk/templates is not read" "$(zettel new --nb E "$EVIL" --type k -- 'x' | jq -r .error); $(leaked)" "template not found in .zk/templates: id_rsa; 0"
+check "nor written into" "$(zettel types add newtype --nb E "$EVIL" | jq -r 'has("error")'); $(ls "$TMP/secrets")" $'true; id_rsa\nsub'
+rm "$EVIL/.zk/templates"; mv "$TMP/templates.keep" "$EVIL/.zk/templates"
+ln -s "$TMP/secrets/sub" "$EVIL/.zk/templates/sub"
+printf '[group.k]\npaths = ["k"]\n[group.k.note]\ntemplate = "sub/x.md"\n' >"$TMP/k.toml"
+cp "$TMP/config.good" "$EVIL/.zk/config.toml"; cat "$TMP/k.toml" >>"$EVIL/.zk/config.toml"
+check "nor a linked folder inside it" "$(zettel new --nb E "$EVIL" --type k -- 'x' | jq -r .error); $(leaked)" "template not found in .zk/templates: sub/x.md; 0"
+rm "$EVIL/.zk/templates/sub"; cp "$TMP/config.good" "$EVIL/.zk/config.toml"
+mkdir -p "$TMP/linkedzk"; cp -r "$EVIL/.zk" "$TMP/linkedzk/real"; mkdir -p "$TMP/linkedzk/nb"; ln -s "$TMP/linkedzk/real" "$TMP/linkedzk/nb/.zk"
+check "a linked .zk is not a notebook" "$(zettel status --nb L "$TMP/linkedzk/nb" | jq -r '.notebooks[0].notebook')" "false"
+ln -s "$TMP/secrets/id_rsa" "$EVIL/inbox/key.md"
+check "a note linking outside is reported" "$(zettel status --nb E "$EVIL" | jq -r '.notebooks[0].outsideLink')" "inbox/key.md"
+res=$(zettel search --nb E "$EVIL" --nb N "$NB" -- '')
+check "and its notebook is left out of search" "$(jq -c '[.outsideLinks, ([.notes[] | select(.notebook == "E")] | length)]' <<<"$res")" '[[{"notebook":"E","link":"inbox/key.md"}],0]'
+check "and of new notes" "$(zettel new --nb E "$EVIL" -- 'x' | jq -r .error)" "a note in this notebook links outside it: inbox/key.md"
+check "so zk never indexed it" "$(leaked)" "0"
+rm "$EVIL/inbox/key.md"
+ln -s "$TMP/secrets" "$EVIL/attachments"
+check "a linked folder is fine: zk does not follow it" "$(zettel status --nb E "$EVIL" | jq -r '.notebooks[0].outsideLink'); $(zettel search --nb E "$EVIL" -- '' | jq '.notes | length > 0'); $(leaked)" "; true; 0"
+rm "$EVIL/attachments"
+first_note=$(ls "$EVIL/inbox" | head -1); ln -s "$first_note" "$EVIL/inbox/alias.md"
+check "a link inside the notebook is fine" "$(zettel status --nb E "$EVIL" | jq -r '.notebooks[0].outsideLink')" ""
+rm "$EVIL/inbox/alias.md"
+
 # A notebook path with sed's special characters.
 zettel init "$TMP/a|e;b" >/dev/null
 touch "$TMP/a|e;b/inbox/n.sync-conflict-20261121-1234-ABC.md"

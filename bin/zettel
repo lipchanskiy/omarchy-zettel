@@ -63,7 +63,37 @@ expand_path() {
   printf '%s' "$p"
 }
 
-is_notebook() { [[ -d $1/.zk ]]; }
+# A notebook has a real .zk folder: a link there could stand for any folder
+# on the computer, and Zettel reads templates from it and writes into it.
+is_notebook() { [[ -d $1/.zk && ! -L $1/.zk ]]; }
+
+# The real path of ROOT/.zk (or ROOT/.zk/SUB), only if it is that folder
+# itself: no link at .zk or SUB, and nothing on the way leading elsewhere.
+real_zk_dir() {
+  local r want d=$1/.zk${2:+/$2}
+  [[ -d $d && ! -L $1/.zk ]] || return 1
+  [[ -z ${2:-} || ! -L $d ]] || return 1
+  r=$(realpath -e -- "$1") || return 1
+  want=$r/.zk${2:+/$2}
+  [[ $(realpath -e -- "$d") == "$want" ]] || return 1
+  printf '%s' "$want"
+}
+
+# The first note in the notebook that is a link to a file outside it, if any.
+# zk indexes a linked note by reading what it points at, so such a link (say
+# idea.md -> ~/.ssh/id_ed25519) would put that file into zk's index and the
+# window. zk skips hidden entries and does not follow linked folders; this
+# looks where zk looks.
+outside_link() {
+  local r l t
+  r=$(realpath -e -- "$1") || return 1
+  while IFS= read -r -d '' l; do
+    t=$(realpath -m -- "$l")
+    [[ -d $t ]] && continue
+    [[ $t == "$r"/* ]] || { printf '%s' "${l#"$1"/}"; return 0; }
+  done < <(find "$1" -mindepth 1 -name '.*' -prune -o -type l -print0 2>/dev/null)
+  return 1
+}
 
 # Whether PATH, with every link in it resolved, is ROOT or inside it. Zettel
 # writes only there, so a link a sync brought in cannot point a journal entry
@@ -208,8 +238,11 @@ zk_in() {
 
 # Writes stdin to .zk/REL (or appends with "append"), never through a link.
 zk_write() {
-  local f=$1/.zk/$2
-  [[ -L $f ]] && return 1
+  local base f dir
+  base=$(real_zk_dir "$1") || return 1
+  f=$base/$2
+  dir=$(dirname -- "$f")
+  [[ -d $dir && $(realpath -e -- "$dir") == "$dir" && ! -L $f ]] || return 1
   if [[ ${3:-} == append ]]; then cat >>"$f"; else cat >"$f"; fi
 }
 
@@ -221,12 +254,13 @@ cmd_status() {
     zk_version=$(zk --version 2>/dev/null | head -1)
   fi
   for i in "${!nb_paths[@]}"; do
-    local p=${nb_paths[$i]} exists=false notebook=false empty=false conflicts="[]" commands=false
+    local p=${nb_paths[$i]} exists=false notebook=false empty=false conflicts="[]" commands=false link=""
     [[ -e $p ]] && exists=true
     [[ -d $p && -z $(ls -A -- "$p" 2>/dev/null) ]] && empty=true
     if is_notebook "$p"; then
       notebook=true
       commands_allowed "$p" && commands=true
+      link=$(outside_link "$p")
       conflicts=$(conflict_files "$p" | while IFS= read -r c; do printf '%s\n' "${c#"$p"/}"; done | sort -u |
         while IFS= read -r c; do
           # The sync tools' markers are in the file name; the folder stays as is.
@@ -241,9 +275,9 @@ cmd_status() {
         jq -Rsc 'split("\n") | map(select(. != "") | split("\u001f") | {copy: .[0], original: .[1]})')
     fi
     rows=$(jq -c --arg name "${nb_names[$i]}" --arg path "$p" \
-      --argjson exists $exists --argjson notebook $notebook --argjson empty $empty --argjson conflicts "$conflicts" --argjson commands $commands \
+      --argjson exists $exists --argjson notebook $notebook --argjson empty $empty --argjson conflicts "$conflicts" --argjson commands $commands --arg link "$link" \
       --argjson home "$([[ ${p%/} == "${HOME%/}" ]] && echo true || echo false)" \
-      '. + [{name: $name, path: $path, exists: $exists, empty: $empty, notebook: $notebook, commands: $commands, isHome: $home, conflicts: $conflicts}]' <<<"$rows")
+      '. + [{name: $name, path: $path, exists: $exists, empty: $empty, notebook: $notebook, commands: $commands, outsideLink: $link, isHome: $home, conflicts: $conflicts}]' <<<"$rows")
   done
   jq -cn --arg zk "$zk_version" --argjson notebooks "$rows" \
     '{zk: ($zk != ""), zkVersion: $zk, notebooks: $notebooks}'
@@ -321,11 +355,16 @@ cmd_search() {
     [[ $arg == --match ]] && sort_args=()
   done
 
-  local i lists=() errors="[]" usable=()
+  local i lists=() errors="[]" usable=() linked="[]" link
   for i in "${!nb_paths[@]}"; do
     local p=${nb_paths[$i]} name=${nb_names[$i]} out
     if ! is_notebook "$p"; then
       errors=$(jq -c --arg n "$name" '. + [$n]' <<<"$errors")
+      continue
+    fi
+    # zk would index what the link points at: leave the notebook out.
+    if link=$(outside_link "$p"); then
+      linked=$(jq -c --arg n "$name" --arg l "$link" '. + [{notebook: $n, link: $l}]' <<<"$linked")
       continue
     fi
     if out=$(zk_in "$p" list --notebook-dir "$p" --format json --quiet --no-pager \
@@ -361,11 +400,11 @@ cmd_search() {
   fi
 
   # Interleave notebooks so relevance ranking survives the merge, then cap.
-  printf '%s\n' "${lists[@]:-[]}" | jq -cs --argjson limit "$limit" --argjson errors "$errors" '
+  printf '%s\n' "${lists[@]:-[]}" | jq -cs --argjson limit "$limit" --argjson errors "$errors" --argjson linked "$linked" '
     . as $lists
     | ([ $lists[] | length ] | max // 0) as $n
     | { notes: ([ range(0; $n) as $i | $lists[] | .[$i] // empty ] | .[0:$limit]),
-        errors: $errors }'
+        errors: $errors, outsideLinks: $linked }'
 }
 
 # --- types -----------------------------------------------------------------
@@ -408,18 +447,19 @@ types_json() {
     [[ -n $tpl ]] && used+="$tpl "
     rows+=("$(jq -cn --arg id "$id" --arg dir "$dir" --arg tpl "${tpl:-$default_tpl}" \
       --argjson content "$(template_has_content "$root" "${tpl:-$default_tpl}")" \
-      --arg tp "$root/.zk/templates/${tpl:-$default_tpl}" \
+      --arg tp "$(template_file "$root" "${tpl:-$default_tpl}")" \
       '{id: $id, kind: "group", dir: $dir, template: $tpl, templatePath: $tp, hasContent: $content}')")
   done <<<"$groups"
 
   local f name
   for f in "$root"/.zk/templates/*.md "$root"/.zk/templates/*.hbs; do
+    real_zk_dir "$root" templates >/dev/null || break
     [[ -f $f ]] || continue
     name=${f##*/}
     [[ $used == *" $name "* ]] && continue
     rows+=("$(jq -cn --arg id "${name%.*}" --arg tpl "$name" \
       --argjson content "$(template_has_content "$root" "$name")" \
-      --arg tp "$root/.zk/templates/$name" \
+      --arg tp "$(template_file "$root" "$name")" \
       '{id: $id, kind: "template", dir: "", template: $tpl, templatePath: $tp, hasContent: $content}')")
   done
 
@@ -445,7 +485,7 @@ default_template() {
 template_file() {
   local root=$1 name=$2 dir f
   [[ -n $name && $name != /* && /$name/ != */../* && /$name/ != */./* && $name != *[[:cntrl:]]* ]] || return 1
-  dir=$(realpath -e -- "$root/.zk/templates") || return 1
+  dir=$(real_zk_dir "$root" templates) || return 1
   f=$dir/$name
   [[ -f $f && ! -L $f ]] || return 1
   [[ $(realpath -e -- "$f") == "$dir"/* ]] || return 1
@@ -453,8 +493,8 @@ template_file() {
 }
 
 template_has_content() {
-  local f=$1/.zk/templates/$2
-  if [[ -f $f ]] && grep -qE '\{\{\{?[[:space:]]*content[[:space:]]*\}\}' "$f"; then echo true; else echo false; fi
+  local f
+  if f=$(template_file "$1" "$2") && grep -qE '\{\{\{?[[:space:]]*content[[:space:]]*\}\}' "$f"; then echo true; else echo false; fi
 }
 
 cmd_types() {
@@ -511,8 +551,9 @@ extra_args() {
 cmd_new() {
   need_zk
   need_one_notebook
-  local root=${nb_paths[0]}
+  local root=${nb_paths[0]} link
   [[ -n ${text//[[:space:]]/} || -n $note_type ]] || die "empty note"
+  link=$(outside_link "$root") && die "a note in this notebook links outside it: $link"
 
   local title body tags title_clean dir
   title=${text%%$'\n'*}
@@ -664,11 +705,11 @@ ensure_sync_files() {
 # added when the config has no [alias] table yet (adding a key to an
 # existing table could not be done safely line by line).
 ensure_zk_compat() {
-  local root=$1 tpl=$1/.zk/templates/journal.md cfg=$1/.zk/config.toml
-  if [[ -f $tpl && ! -L $tpl && $(cat "$tpl") == '# {{title}}' ]]; then
+  local root=$1 tpl cfg=$1/.zk/config.toml
+  if tpl=$(template_file "$root" journal.md) && [[ $(cat -- "$tpl") == '# {{title}}' ]]; then
     zk_write "$root" templates/journal.md < <(printf '%s\n' "# {{format-date now '%Y-%m-%d'}}") && echo "journal.md"
   fi
-  if [[ -f $cfg && ! -L $cfg ]] && ! grep -qE '^[[:space:]]*\[alias\]' "$cfg"; then
+  if real_zk_dir "$root" >/dev/null && [[ -f $cfg && ! -L $cfg ]] && ! grep -qE '^[[:space:]]*\[alias\]' "$cfg"; then
     zk_write "$root" config.toml append < <(
       printf '\n[alias]\n'
       printf '%s\n' "# \`zk daily\` opens today's journal, the same file Zettel's Alt+Enter writes to."

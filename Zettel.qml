@@ -36,6 +36,9 @@ Item {
   // Notebooks whose commands the user allowed in Zettel's settings
   // ("allowCommands"); for every other notebook zk runs none.
   property var commandsOn: []
+  // Notebooks left out because a note in them links to a file outside the
+  // notebook, which zk would read into its index: [{ name, link }].
+  property var linkedOut: []
   // Which conflict a note is part of: as the copy or as the original.
   function conflictOf(path) {
     for (var i = 0; i < root.conflicts.length; i++) {
@@ -218,6 +221,11 @@ Item {
     for (var c = 0; c < status.notebooks.length; c++)
       if (status.notebooks[c].notebook && status.notebooks[c].commands === true) on.push(status.notebooks[c].name)
     root.commandsOn = on
+    var linked = []
+    for (var l = 0; l < status.notebooks.length; l++)
+      if (status.notebooks[l].notebook && status.notebooks[l].outsideLink)
+        linked.push({ name: status.notebooks[l].name, link: String(status.notebooks[l].outsideLink).slice(0, 120) })
+    root.linkedOut = linked
     root.phase = "ready"
     if (root.phase === "ready") {
       root.requestedSearch = "\u0000"
@@ -1467,6 +1475,8 @@ Item {
             var typing = input.text.length > 0
             var hint = strings.t((root.defaultKind === "daily" ? "hint.readyJournal" : "hint.ready") + (typing ? "Typing" : ""))
             if (root.multiNotebook) hint += "  ·  " + strings.t("hint.notebook")
+            if (root.linkedOut.length > 0)
+              hint = strings.t("hint.linkedOut").arg(root.linkedOut[0].name).arg(root.linkedOut[0].link) + "  ·  " + hint
             if (root.commandsOn.length > 0) hint = strings.t("hint.commandsOn").arg(root.commandsOn.join(", ")) + "  ·  " + hint
             if (root.missingNotebooks.length > 0) hint += "  ·  " + strings.t("hint.missing").arg(root.missingNotebooks.join(", "))
             // A sync conflict matters more than the key hints: say it first.
