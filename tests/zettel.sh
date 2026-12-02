@@ -273,19 +273,40 @@ check "nor a linked folder inside it" "$(zettel new --nb E "$EVIL" --type k -- '
 rm "$EVIL/.zk/templates/sub"; cp "$TMP/config.good" "$EVIL/.zk/config.toml"
 mkdir -p "$TMP/linkedzk"; cp -r "$EVIL/.zk" "$TMP/linkedzk/real"; mkdir -p "$TMP/linkedzk/nb"; ln -s "$TMP/linkedzk/real" "$TMP/linkedzk/nb/.zk"
 check "a linked .zk is not a notebook" "$(zettel status --nb L "$TMP/linkedzk/nb" | jq -r '.notebooks[0].notebook')" "false"
+# A note that links outside the notebook leads nowhere for zk: it is skipped,
+# and the rest of the notebook works.
 ln -s "$TMP/secrets/id_rsa" "$EVIL/inbox/key.md"
-check "a note linking outside is reported" "$(zettel status --nb E "$EVIL" | jq -r '.notebooks[0].outsideLink')" "inbox/key.md"
-res=$(zettel search --nb E "$EVIL" --nb N "$NB" -- '')
-check "and its notebook is left out of search" "$(jq -c '[.outsideLinks, ([.notes[] | select(.notebook == "E")] | length)]' <<<"$res")" '[[{"notebook":"E","link":"inbox/key.md"}],0]'
-check "and of new notes" "$(zettel new --nb E "$EVIL" -- 'x' | jq -r .error)" "a note in this notebook links outside it: inbox/key.md"
-check "so zk never indexed it" "$(leaked)" "0"
+res=$(zettel search --nb E "$EVIL" -- '')
+check "a note linking outside is not indexed" "$(jq '[.notes[] | select(.filename == "key.md")] | length' <<<"$res"); $(jq '.notes | length > 0' <<<"$res"); $(leaked)" "0; true; 0"
+check "and new notes still work" "$(made "$(zettel new --nb E "$EVIL" -- 'x' | jq -r '.path // .error')"); $(leaked)" "note; 0"
 rm "$EVIL/inbox/key.md"
-ln -s "$TMP/secrets" "$EVIL/attachments"
-check "a linked folder is fine: zk does not follow it" "$(zettel status --nb E "$EVIL" | jq -r '.notebooks[0].outsideLink'); $(zettel search --nb E "$EVIL" -- '' | jq '.notes | length > 0'); $(leaked)" "; true; 0"
-rm "$EVIL/attachments"
 first_note=$(ls "$EVIL/inbox" | head -1); ln -s "$first_note" "$EVIL/inbox/alias.md"
-check "a link inside the notebook is fine" "$(zettel status --nb E "$EVIL" | jq -r '.notebooks[0].outsideLink')" ""
+check "a link inside the notebook is fine" "$(zettel search --nb E "$EVIL" -- '' | jq '[.notes[] | select(.filename == "alias.md")] | length')" "1"
 rm "$EVIL/inbox/alias.md"
+
+# A sync can swap a file for a link at any moment, also after Zettel looked.
+# A bwrap in front of the real one makes the swap right before the sandbox
+# starts: when the call's arguments contain RACE_ON, it runs RACE first.
+printf '#!/bin/bash\n[[ -n ${RACE:-} && " $* " == *" $RACE_ON "* ]] && bash -c "$RACE"\nexec %q "$@"\n' "$(command -v bwrap)" >"$TMP/path/bwrap"
+chmod +x "$TMP/path/bwrap"
+race() { RACE_ON=$1 RACE=$2 zettel "${@:3}"; }
+race list "ln -sf '$TMP/secrets/id_rsa' '$EVIL/inbox/late.md'" search --nb E "$EVIL" -- '' >/dev/null
+check "a note swapped in after the check is not indexed" "$(leaked)" "0"
+rm -f "$EVIL/inbox/late.md"
+cp "$EVIL/.zk/templates/default.md" "$TMP/default.keep"
+out=$(race new "ln -sf '$TMP/secrets/id_rsa' '$EVIL/.zk/templates/default.md'" new --nb E "$EVIL" -- 'swapped' | jq -r 'has("error")')
+check "a template swapped after the check is not read" "$out; $(leaked)" "true; 0"
+rm "$EVIL/.zk/templates/default.md"; cp "$TMP/default.keep" "$EVIL/.zk/templates/default.md"
+day=$EVIL/journal/$(date +%F).md
+race bash "rm -f '$day'; ln -s '$TMP/victim' '$day'" daily --nb E "$EVIL" -- 'swapped' >/dev/null
+check "a journal swapped for a link after the check is not written through" "$(cat "$TMP/victim")" "victim"
+rm -f "$day"
+mkdir -p "$EVIL/drop"
+race bash "rm -rf '$EVIL/drop'; ln -sfn '$TMP/elsewhere' '$EVIL/drop'" new --nb E "$EVIL" --inbox drop -- 'swapped' >/dev/null
+check "a folder swapped for a link after the check is not written through" "$(ls "$TMP/elsewhere" | wc -l)" "0"
+rm -f "$EVIL/drop"
+rm "$TMP/path/bwrap"
+
 
 # A notebook path with sed's special characters.
 zettel init "$TMP/a|e;b" >/dev/null

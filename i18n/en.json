@@ -61,6 +61,5 @@
   "setup.later": "No shortcut was added. Run zettel setup in a terminal whenever you want one.",
   "commands.skipped": "Note saved without its template's commands",
   "commands.skippedBody": "Zettel doesn't run commands from %1's templates ({{sh}}). For a notebook of your own you can allow them in Zettel's settings: \"allowCommands\": true.",
-  "hint.commandsOn": "Commands allowed: %1",
-  "hint.linkedOut": "%1 is off: %2 links to a file outside the notebook"
+  "hint.commandsOn": "Commands allowed: %1"
 }

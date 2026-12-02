@@ -19,6 +19,7 @@ Notes are plain Markdown files in a folder you own, managed by [zk](https://gith
 
 - Omarchy 4 (the Quickshell shell with plugin support)
 - [zk](https://github.com/zk-org/zk) and jq. If either is missing, Zettel shows an Install button that installs both with `omarchy pkg add`.
+- bubblewrap, which every Omarchy system already has (GTK needs it).
 
 ## Install
 
@@ -208,11 +209,11 @@ zk can run commands written in a notebook's own settings: an `[alias]` in `.zk/c
 
 So Zettel never lets them run. zk runs all of these through one shell, and takes it first from the `ZK_SHELL` environment variable; Zettel sets that to `false` whenever it calls zk. Aliases, `[tool]` programs and `{{sh}}` then do nothing, whatever the notebook's settings say. A template with `{{sh}}` still makes the note, without the command's output, and Zettel tells you so.
 
-Two more rules hold for every notebook:
+More rules hold for every notebook:
 
 - **Notes are written by Zettel.** zk only proposes the new note's name and text (`zk new --dry-run`); Zettel checks that the file is new, inside the notebook and not behind a link, and writes it. A `filename` setting cannot put a note anywhere else. Journal entries are written by Zettel too, with the same checks.
 - **Templates come from `.zk/templates`.** Zettel tells zk which template to use, always a plain file there. A config naming one anywhere else (`../`, an absolute path) is not followed: zk would copy that file, whatever it is, into a note that sync then carries off. `.zk` and `.zk/templates` must be real folders, not links, for the same reason. If the template is missing, Zettel says so instead of making the note.
-- **Nothing outside the notebook is read into it.** zk indexes a note that is a link by reading what it points at, so a note linking to a file outside the notebook (`idea.md -> ~/.ssh/id_ed25519`) would bring that file into zk's index and the window. Zettel leaves such a notebook out of search and new notes, and the bottom of the window names the link. Links to folders are fine: zk does not follow them.
+- **zk sees only the notebook.** zk, and every write Zettel makes into a notebook, run in a [bubblewrap](https://github.com/containers/bubblewrap) sandbox that holds the system (`/usr`, read-only) and that one notebook: not your home folder, not `/tmp`, no network. A synced file can turn into a link at any moment, say `idea.md -> ~/.ssh/id_ed25519`; in the sandbox it leads nowhere, so zk cannot read that file into its index or a note, and Zettel cannot write through it. The kernel decides this as each file is opened, so there is no moment between a check and its use. Links inside the notebook work as usual. The sandbox costs a few milliseconds per call.
 
 For a notebook of your own whose templates use `{{sh}}`, allow its commands in Zettel's settings:
 
@@ -222,7 +223,7 @@ For a notebook of your own whose templates use `{{sh}}`, allow its commands in Z
 ]
 ```
 
-Only Zettel's settings file can allow this, never anything inside a notebook. Everything in that notebook's `.zk` folder can then run commands as you, so allow it only for notebooks nobody else can change. The bottom of the window lists the notebooks whose commands are allowed. zk itself, run by hand in a terminal or by your editor, is not affected by any of this.
+Only Zettel's settings file can allow this, never anything inside a notebook. Everything in that notebook's `.zk` folder can then run commands as you, and zk runs outside the sandbox there, since those commands may need the rest of the system. So allow it only for notebooks nobody else can change. The bottom of the window lists the notebooks whose commands are allowed. zk itself, run by hand in a terminal or by your editor, is not affected by any of this.
 
 ## The `zettel` command
 
