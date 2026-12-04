@@ -294,8 +294,13 @@ race list "ln -sf '$TMP/secrets/id_rsa' '$EVIL/inbox/late.md'" search --nb E "$E
 check "a note swapped in after the check is not indexed" "$(leaked)" "0"
 rm -f "$EVIL/inbox/late.md"
 cp "$EVIL/.zk/templates/default.md" "$TMP/default.keep"
-out=$(race new "ln -sf '$TMP/secrets/id_rsa' '$EVIL/.zk/templates/default.md'" new --nb E "$EVIL" -- 'swapped' | jq -r 'has("error")')
-check "a template swapped after the check is not read" "$out; $(leaked)" "true; 0"
+out=$(race new "ln -sf '$TMP/secrets/id_rsa' '$EVIL/.zk/templates/default.md'" new --nb E "$EVIL" -- 'swapped' | jq -r '.path // .error')
+check "a template swapped after it was read is not used: zk gets what was checked" "$(head -1 "$out"); $(leaked)" "# swapped; 0"
+rm "$EVIL/.zk/templates/default.md"; cp "$TMP/default.keep" "$EVIL/.zk/templates/default.md"
+# zk's global config is the user's, but not the notebook's to read.
+mkdir -p "$TMP/xdg/zk"; cp "$TMP/secrets/id_rsa" "$TMP/xdg/zk/private"
+XDG_CONFIG_HOME=$TMP/xdg race new "ln -sf '$TMP/xdg/zk/private' '$EVIL/.zk/templates/default.md'" new --nb E "$EVIL" -- 'swapped' >/dev/null
+check "a template swapped for a link into zk's global config is not read" "$(leaked)" "0"
 rm "$EVIL/.zk/templates/default.md"; cp "$TMP/default.keep" "$EVIL/.zk/templates/default.md"
 day=$EVIL/journal/$(date +%F).md
 race bash "rm -f '$day'; ln -s '$TMP/victim' '$day'" daily --nb E "$EVIL" -- 'swapped' >/dev/null

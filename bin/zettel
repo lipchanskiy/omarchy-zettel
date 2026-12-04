@@ -94,7 +94,10 @@ real_zk_dir() {
 #
 # The notebook is mounted at its real path and, when ROOT reaches it through
 # a link, at ROOT too, so paths zk prints are the same as without the sandbox.
-# zk's own global config (~/.config/zk) is the user's and stays readable.
+# zk's global config (~/.config/zk) is left out too: only the notebook's own
+# settings apply. NB_EXTRA holds more bwrap arguments for one call (the
+# template copy in cmd_new).
+NB_EXTRA=()
 in_nb() {
   local root r
   root=$(realpath -ms -- "$1") && r=$(realpath -e -- "$1") || return 1
@@ -104,13 +107,11 @@ in_nb() {
     --symlink usr/lib /lib --symlink usr/lib /lib64
     --ro-bind-try /etc/ld.so.cache /etc/ld.so.cache --ro-bind-try /etc/localtime /etc/localtime
     --proc /proc --dev /dev --tmpfs /tmp
-    --ro-bind-try "$ZK_GLOBAL" "$ZK_GLOBAL"
     --bind "$r" "$r")
   [[ $root != "$r" ]] && args+=(--bind "$r" "$root")
+  args+=("${NB_EXTRA[@]}")
   bwrap "${args[@]}" --chdir "$r" --remount-ro / -- "$@"
 }
-
-ZK_GLOBAL=${XDG_CONFIG_HOME:-$HOME/.config}/zk
 
 need_bwrap() { command -v bwrap >/dev/null 2>&1 || die "bubblewrap is not installed"; }
 
@@ -522,9 +523,24 @@ template_file() {
   printf '%s' "$f"
 }
 
+# Prints the template NAME of the notebook at ROOT. The file is opened once,
+# in the sandbox, and read only if what was opened is a plain file in
+# .zk/templates, so a link swapped in at any moment cannot change what is
+# read. cmd_new hands zk a copy of exactly this text.
+template_text() {
+  local dir
+  template_file "$1" "$2" >/dev/null || return 1
+  dir=$(real_zk_dir "$1" templates) || return 1
+  in_nb "$1" timeout 5 bash -c '
+    exec 3<"$1" || exit 1
+    [[ -f /proc/self/fd/3 && $(readlink /proc/self/fd/3) == "$2"/* ]] || exit 1
+    cat <&3' _ "$dir/$2" "$dir" 2>/dev/null
+}
+
+has_content_re='\{\{\{?[[:space:]]*content[[:space:]]*\}\}'
+
 template_has_content() {
-  local f
-  if f=$(template_file "$1" "$2") && grep -qE '\{\{\{?[[:space:]]*content[[:space:]]*\}\}' "$f"; then echo true; else echo false; fi
+  if template_text "$1" "$2" | grep -qE "$has_content_re"; then echo true; else echo false; fi
 }
 
 cmd_types() {
@@ -630,17 +646,27 @@ cmd_new() {
     [[ -z ${title//[[:space:]]/} ]] && title=${date_label:-$(date +%F)}
   fi
 
-  tpl_path=$(template_file "$root" "$tpl_name") || die "template not found in .zk/templates: $tpl_name"
-  type_args+=(--template="$tpl_path")
-  has_content=$(template_has_content "$root" "$tpl_name")
-
   extra_args
-  local path content=$body out err skipped=false
+  # out, err and tpl stay global: the EXIT trap removes them.
+  local path content=$body skipped=false
+  out=$(mktemp) && err=$(mktemp) && tpl=$(mktemp) || die "cannot create a temporary file"
+  trap 'rm -f -- "$out" "$err" "$tpl"' EXIT
+  # zk gets a copy of the template as it was read and checked, never the file
+  # in the notebook, which a sync could swap in the meantime.
+  template_text "$root" "$tpl_name" >"$tpl" || die "template not found in .zk/templates: $tpl_name"
+  if commands_allowed "$root"; then
+    tpl_path=$tpl
+  else
+    tpl_path=/run/zettel/${tpl_name##*/}
+    NB_EXTRA=(--ro-bind "$tpl" "$tpl_path")
+  fi
+  type_args+=(--template="$tpl_path")
+  if grep -qE "$has_content_re" "$tpl"; then has_content=true; else has_content=false; fi
   [[ $has_content == true ]] || content=""
-  out=$(mktemp) && err=$(mktemp) || die "cannot create a temporary file"
   # zk only proposes the note: its path (last line on stderr) and its text.
   printf '%s' "$content" | zk_in "$root" new --notebook-dir "$root" --interactive --dry-run \
     --title="$title" "${type_args[@]}" "${extras[@]}" -- "$dir" >"$out" 2>"$err"
+  NB_EXTRA=()
   path=$(tail -n1 "$err")
   grep -qF '{{sh}} command failed' "$err" && skipped=true
   # Zettel writes it: a new file, inside the notebook, not through a link,
@@ -743,7 +769,7 @@ ensure_sync_files() {
 # existing table could not be done safely line by line).
 ensure_zk_compat() {
   local root=$1 tpl cfg=$1/.zk/config.toml
-  if tpl=$(template_file "$root" journal.md) && [[ $(cat -- "$tpl") == '# {{title}}' ]]; then
+  if [[ $(template_text "$root" journal.md) == '# {{title}}' ]]; then
     zk_write "$root" templates/journal.md < <(printf '%s\n' "# {{format-date now '%Y-%m-%d'}}") && echo "journal.md"
   fi
   if real_zk_dir "$root" >/dev/null && [[ -f $cfg && ! -L $cfg ]] && ! grep -qE '^[[:space:]]*\[alias\]' "$cfg"; then
