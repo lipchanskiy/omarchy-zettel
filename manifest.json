@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "lipchanskiy.zettel",
   "name": "Zettel",
-  "version": "0.3.1",
+  "version": "0.3.2",
   "author": "lipchanskiy",
   "description": "Find and capture notes from anywhere, backed by zk",
   "kinds": ["overlay"],
