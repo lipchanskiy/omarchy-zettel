@@ -297,6 +297,13 @@ cp "$EVIL/.zk/templates/default.md" "$TMP/default.keep"
 out=$(race new "ln -sf '$TMP/secrets/id_rsa' '$EVIL/.zk/templates/default.md'" new --nb E "$EVIL" -- 'swapped' | jq -r '.path // .error')
 check "a template swapped after it was read is not used: zk gets what was checked" "$(head -1 "$out"); $(leaked)" "# swapped; 0"
 rm "$EVIL/.zk/templates/default.md"; cp "$TMP/default.keep" "$EVIL/.zk/templates/default.md"
+# A huge template from a sync is refused, not copied.
+head -c 300000 /dev/zero | tr '\0' x >"$EVIL/.zk/templates/default.md"
+check "a huge template is refused" "$(zettel new --nb E "$EVIL" -- 'big' | jq -r .error)" "template too large (over 256 KB): default.md"
+{ head -c 100000 /dev/zero | tr '\0' x; for i in {1..12}; do printf '{{content}}'; done; echo; } >"$EVIL/.zk/templates/default.md"
+body=$(head -c 100000 /dev/zero | tr '\0' y)
+check "so is a note that would grow past the limit" "$(zettel new --nb E "$EVIL" -- $'big\n'"$body" | jq -r .error)" "the new note would be over 1024 KB"
+rm "$EVIL/.zk/templates/default.md"; cp "$TMP/default.keep" "$EVIL/.zk/templates/default.md"
 # zk's global config is the user's, but not the notebook's to read.
 mkdir -p "$TMP/xdg/zk"; cp "$TMP/secrets/id_rsa" "$TMP/xdg/zk/private"
 XDG_CONFIG_HOME=$TMP/xdg race new "ln -sf '$TMP/xdg/zk/private' '$EVIL/.zk/templates/default.md'" new --nb E "$EVIL" -- 'swapped' >/dev/null

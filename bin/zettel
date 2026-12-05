@@ -526,7 +526,11 @@ template_file() {
 # Prints the template NAME of the notebook at ROOT. The file is opened once,
 # in the sandbox, and read only if what was opened is a plain file in
 # .zk/templates, so a link swapped in at any moment cannot change what is
-# read. cmd_new hands zk a copy of exactly this text.
+# read. cmd_new hands zk a copy of exactly this text. A template is a few
+# hundred bytes; one over MAX_TEMPLATE is refused (status 4), so a huge file
+# from a sync cannot fill memory or /tmp.
+MAX_TEMPLATE=262144
+MAX_NOTE=1048576
 template_text() {
   local dir
   template_file "$1" "$2" >/dev/null || return 1
@@ -534,7 +538,8 @@ template_text() {
   in_nb "$1" timeout 5 bash -c '
     exec 3<"$1" || exit 1
     [[ -f /proc/self/fd/3 && $(readlink /proc/self/fd/3) == "$2"/* ]] || exit 1
-    cat <&3' _ "$dir/$2" "$dir" 2>/dev/null
+    (($(stat -L -c %s /proc/self/fd/3) <= $3)) || exit 4
+    head -c "$3" <&3' _ "$dir/$2" "$dir" "$MAX_TEMPLATE" 2>/dev/null
 }
 
 has_content_re='\{\{\{?[[:space:]]*content[[:space:]]*\}\}'
@@ -653,7 +658,12 @@ cmd_new() {
   trap 'rm -f -- "$out" "$err" "$tpl"' EXIT
   # zk gets a copy of the template as it was read and checked, never the file
   # in the notebook, which a sync could swap in the meantime.
-  template_text "$root" "$tpl_name" >"$tpl" || die "template not found in .zk/templates: $tpl_name"
+  template_text "$root" "$tpl_name" >"$tpl"
+  case $? in
+  0) ;;
+  4) die "template too large (over $((MAX_TEMPLATE / 1024)) KB): $tpl_name" ;;
+  *) die "template not found in .zk/templates: $tpl_name" ;;
+  esac
   if commands_allowed "$root"; then
     tpl_path=$tpl
   else
@@ -663,10 +673,14 @@ cmd_new() {
   type_args+=(--template="$tpl_path")
   if grep -qE "$has_content_re" "$tpl"; then has_content=true; else has_content=false; fi
   [[ $has_content == true ]] || content=""
-  # zk only proposes the note: its path (last line on stderr) and its text.
-  printf '%s' "$content" | zk_in "$root" new --notebook-dir "$root" --interactive --dry-run \
-    --title="$title" "${type_args[@]}" "${extras[@]}" -- "$dir" >"$out" 2>"$err"
+  # zk only proposes the note: its path (last line on stderr) and its text,
+  # both cut off past a limit so no template can make them fill /tmp.
+  {
+    printf '%s' "$content" | zk_in "$root" new --notebook-dir "$root" --interactive --dry-run \
+      --title="$title" "${type_args[@]}" "${extras[@]}" -- "$dir" 2>&3 | head -c $((MAX_NOTE + 1)) >"$out"
+  } 3>&1 | head -c 65536 >"$err"
   NB_EXTRA=()
+  (($(stat -c %s -- "$out") <= MAX_NOTE)) || die "the new note would be over $((MAX_NOTE / 1024)) KB"
   path=$(tail -n1 "$err")
   grep -qF '{{sh}} command failed' "$err" && skipped=true
   # Zettel writes it: a new file, inside the notebook, not through a link,
